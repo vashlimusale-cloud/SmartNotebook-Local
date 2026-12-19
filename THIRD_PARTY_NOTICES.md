@@ -6,8 +6,9 @@ SmartNotebook uses only permissive open-source dependencies (MIT, Apache-2.0, BS
 | Package | License | Purpose |
 | --- | --- | --- |
 | `react` / `react-dom` | MIT | Desktop & phone UI rendering |
-| `konva` / `react-konva` | MIT | Committed world-space 2D canvas engine |
+| `konva` / `react-konva` | MIT | Committed world-space 2D canvas engine & `Transformer` |
 | `perfect-freehand` | MIT | Smooth pressure/velocity ink outline generator |
+| `rbush` / `@types/rbush` | MIT | R-tree spatial index for instant lasso & multi-select |
 | `zod` | MIT | Runtime protocol message validation |
 | `ws` | MIT | Low-latency WebSocket host server (`perMessageDeflate: false`, `TCP_NODELAY`) |
 | `qrcode` | MIT | Local QR code generation (PNG data URL + terminal ASCII) |

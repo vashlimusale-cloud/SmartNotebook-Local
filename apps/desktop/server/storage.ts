@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  DOCUMENT_SCHEMA_VERSION,
   NotebookDocument,
   type CanvasBackground,
   type ClientRole,
@@ -14,14 +15,32 @@ import {
 } from '@smartnotebook/shared-protocol';
 import { appendJournalLineSync, atomicWriteFileSync } from './atomicFs.js';
 
+export type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
+
+const MIME_TO_EXT: Record<SupportedImageMime, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+};
+
+const EXT_TO_MIME: Record<string, SupportedImageMime> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
 export interface NotebookManifest {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   notebookId: string;
   title: string;
   createdAtMs: number;
   updatedAtMs: number;
   revision: number;
   strokeCount: number;
+  textCount?: number;
+  imageCount?: number;
+  layerCount?: number;
   background: CanvasBackground;
 }
 
@@ -244,13 +263,16 @@ export class NotebookStorage {
     this.ensurePackageDirs(id);
     const p = this.packagePaths(id);
     const manifest: NotebookManifest = {
-      schemaVersion: 1,
+      schemaVersion: DOCUMENT_SCHEMA_VERSION,
       notebookId: id,
       title: title.trim() || 'Untitled Notebook',
       createdAtMs: now,
       updatedAtMs: now,
       revision: doc.revision,
       strokeCount: doc.getCommittedCount(),
+      textCount: doc.getTexts().length,
+      imageCount: doc.getImages().length,
+      layerCount: doc.getLayers().length,
       background: doc.background,
     };
 
@@ -501,14 +523,18 @@ export class NotebookStorage {
     const p = this.packagePaths(id);
     const now = Date.now();
     const state = doc.serialize();
+    doc.compactHistory();
     const manifest: NotebookManifest = {
-      schemaVersion: 1,
+      schemaVersion: DOCUMENT_SCHEMA_VERSION,
       notebookId: id,
       title: row.title,
       createdAtMs: row.created_at_ms,
       updatedAtMs: now,
       revision: state.revision,
       strokeCount: state.strokes.length,
+      textCount: state.texts?.length ?? 0,
+      imageCount: state.images?.length ?? 0,
+      layerCount: state.layers?.length ?? 1,
       background: state.background,
     };
 
@@ -550,6 +576,52 @@ export class NotebookStorage {
       this.recoveredFromCrash = false;
       if (this.saveStatus === 'recovered') this.saveStatus = 'saved';
     }
+  }
+
+  // ---------- Image Assets (stored inside <notebook>/assets/) ----------
+
+  saveImageAsset(
+    notebookId: string,
+    bytes: Buffer,
+    mimeType: SupportedImageMime,
+  ): { assetId: string; ext: string; mimeType: SupportedImageMime; filePath: string } {
+    this.ensurePackageDirs(notebookId);
+    const ext = MIME_TO_EXT[mimeType];
+    const assetId = `img-${crypto.randomUUID()}`;
+    const p = this.packagePaths(notebookId);
+    const targetPath = path.join(p.assets, `${assetId}.${ext}`);
+    const tmpPath = `${targetPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+
+    const fd = fs.openSync(tmpPath, 'w');
+    try {
+      fs.writeFileSync(fd, bytes);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, targetPath);
+
+    return { assetId, ext, mimeType, filePath: targetPath };
+  }
+
+  resolveImageAsset(
+    notebookId: string,
+    assetId: string,
+  ): { filePath: string; mimeType: SupportedImageMime } | null {
+    // Strictly validate IDs against path traversal
+    if (!/^[a-zA-Z0-9_-]+$/.test(notebookId) || !/^[a-zA-Z0-9_-]+$/.test(assetId)) {
+      return null;
+    }
+    const assetsDir = this.packagePaths(notebookId).assets;
+    if (!fs.existsSync(assetsDir)) return null;
+
+    for (const [ext, mimeType] of Object.entries(EXT_TO_MIME)) {
+      const candidate = path.join(assetsDir, `${assetId}${ext}`);
+      if (candidate.startsWith(assetsDir) && fs.existsSync(candidate)) {
+        return { filePath: candidate, mimeType };
+      }
+    }
+    return null;
   }
 
   // ---------- Paired Devices & Session Records (SQLite) ----------

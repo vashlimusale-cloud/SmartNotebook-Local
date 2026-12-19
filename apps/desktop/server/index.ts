@@ -16,7 +16,7 @@ import {
 } from '@smartnotebook/shared-protocol';
 import { detectLanCandidates, isLoopbackAddress } from './network.js';
 import { PairingManager, type PendingApproval } from './pairing.js';
-import { NotebookStorage } from './storage.js';
+import { NotebookStorage, type SupportedImageMime } from './storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -403,6 +403,12 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     return;
   }
 
+  if (msg.type === 'layer:set-active') {
+    doc.setActiveLayer(msg.layerId);
+    broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: Date.now() });
+    return;
+  }
+
   // ---------- Operation Dedup + Sequence Tracking ----------
   const dedupCheck = dedup.checkAndRecord(client.sessionId, msg.operationId, msg.sequence);
   client.lastSequence = Math.max(client.lastSequence, msg.sequence);
@@ -614,6 +620,201 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       return;
     }
 
+    case 'object:transform': {
+      const changed = doc.transformObjects(msg.ids, msg.transform);
+      if (changed) {
+        storage.recordDurableOp(doc, {
+          kind: 'snapshot',
+          revision: doc.revision,
+          ts: Date.now(),
+          state: doc.serialize(),
+        });
+        broadcast({
+          type: 'history:sync',
+          snapshot: doc.getSnapshot(),
+          serverTimeMs: Date.now(),
+        });
+        broadcastNotebookStatus();
+      }
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
+
+    case 'object:delete': {
+      const changed = doc.deleteObjects(msg.ids);
+      if (changed) {
+        storage.recordDurableOp(doc, {
+          kind: 'snapshot',
+          revision: doc.revision,
+          ts: Date.now(),
+          state: doc.serialize(),
+        });
+        broadcast({
+          type: 'history:sync',
+          snapshot: doc.getSnapshot(),
+          serverTimeMs: Date.now(),
+        });
+        broadcastNotebookStatus();
+      }
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
+
+    case 'object:duplicate': {
+      const newIds = doc.duplicateObjects(msg.ids, msg.offsetX, msg.offsetY);
+      const now = Date.now();
+      if (newIds.length > 0) {
+        storage.recordDurableOp(doc, {
+          kind: 'snapshot',
+          revision: doc.revision,
+          ts: now,
+          state: doc.serialize(),
+        });
+        broadcast({
+          type: 'object:duplicate-applied',
+          operationId: msg.operationId,
+          newIds,
+          snapshot: doc.getSnapshot(),
+          serverTimeMs: now,
+        });
+        broadcastNotebookStatus();
+      }
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+    case 'text:upsert': {
+      doc.upsertText(msg.text);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      broadcastNotebookStatus();
+      return;
+    }
+
+    case 'image:add': {
+      doc.addImage(msg.image);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      broadcastNotebookStatus();
+      return;
+    }
+
+    case 'layer:create': {
+      doc.createLayer(msg.name);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+    case 'layer:update': {
+      doc.updateLayer(msg.layerId, {
+        name: msg.name,
+        visible: msg.visible,
+        locked: msg.locked,
+      });
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+    case 'layer:reorder': {
+      doc.reorderLayers(msg.orderedIds);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
     case 'history:undo': {
       doc.undo();
       storage.recordDurableOp(doc, {
@@ -747,10 +948,14 @@ const server = http.createServer(async (req, res) => {
       res.end(
         JSON.stringify({
           ok: true,
-          phase: 1,
+          phase: 2,
+          schemaVersion: doc.schemaVersion,
           protocolVersion: PROTOCOL_VERSION,
           revision: doc.revision,
           committedStrokes: doc.getCommittedCount(),
+          textCount: doc.getTexts().length,
+          imageCount: doc.getImages().length,
+          layerCount: doc.getLayers().length,
           activeNotebook: nb.activeNotebook.title,
           saveStatus: nb.saveStatus,
           recoveredFromCrash: nb.recoveredFromCrash,
@@ -759,6 +964,76 @@ const server = http.createServer(async (req, res) => {
           port: PORT,
         }),
       );
+      return;
+    }
+
+    if (pathname === '/api/assets/upload' && req.method === 'POST') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Asset upload is restricted to the desktop host.' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const MAX_BYTES = 15 * 1024 * 1024;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > MAX_BYTES) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Image exceeds 15 MB limit.' }));
+          return;
+        }
+        chunks.push(buf);
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        dataUrl?: string;
+        mimeType?: string;
+      };
+      const mime = body.mimeType as SupportedImageMime | undefined;
+      if (
+        !body.dataUrl ||
+        !mime ||
+        (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp')
+      ) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Only image/png, image/jpeg, and image/webp are supported.' }));
+        return;
+      }
+      const base64Part = body.dataUrl.includes(',') ? body.dataUrl.split(',')[1] : body.dataUrl;
+      const bytes = Buffer.from(base64Part, 'base64');
+      const notebookId = storage.getActiveNotebookId();
+      const saved = storage.saveImageAsset(notebookId, bytes, mime);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          assetId: saved.assetId,
+          notebookId,
+          mimeType: saved.mimeType,
+          url: `/api/assets/${notebookId}/${saved.assetId}`,
+        }),
+      );
+      return;
+    }
+
+    if (pathname.startsWith('/api/assets/') && req.method === 'GET') {
+      const parts = pathname.slice('/api/assets/'.length).split('/');
+      if (parts.length !== 2) {
+        res.writeHead(404);
+        res.end('Asset not found');
+        return;
+      }
+      const found = storage.resolveImageAsset(parts[0], parts[1]);
+      if (!found) {
+        res.writeHead(404);
+        res.end('Asset not found');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': found.mimeType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      });
+      fs.createReadStream(found.filePath).pipe(res);
       return;
     }
 

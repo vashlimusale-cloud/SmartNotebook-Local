@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,22 +12,24 @@ import {
   type ClientMessage,
   type ClientRole,
   type PairingInfo,
-  type SerializedNotebookState,
   type ServerMessage,
 } from '@smartnotebook/shared-protocol';
 import { detectLanCandidates, isLoopbackAddress } from './network.js';
-import { PairingManager } from './pairing.js';
+import { PairingManager, type PendingApproval } from './pairing.js';
+import { NotebookStorage } from './storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Resolve paths relative to apps/desktop/dist-server/
 const DESKTOP_ROOT = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..', '..');
-const DESKTOP_DIST = path.join(DESKTOP_ROOT, 'dist');
-const PHONE_DIST = path.join(REPO_ROOT, 'apps', 'phone', 'dist');
-const DATA_DIR = path.join(REPO_ROOT, '.smartnotebook-phase0');
-const NOTEBOOK_FILE = path.join(DATA_DIR, 'active-notebook.json');
+const DESKTOP_DIST = process.env.SMARTNOTEBOOK_DESKTOP_DIST || path.join(DESKTOP_ROOT, 'dist');
+const PHONE_DIST =
+  process.env.SMARTNOTEBOOK_PHONE_DIST || path.join(REPO_ROOT, 'apps', 'phone', 'dist');
+const DATA_DIR = process.env.SMARTNOTEBOOK_DATA_DIR || path.join(REPO_ROOT, '.smartnotebook-data');
+const LEGACY_PHASE0_FILE = process.env.SMARTNOTEBOOK_DATA_DIR
+  ? undefined
+  : path.join(REPO_ROOT, '.smartnotebook-phase0', 'active-notebook.json');
 
 const PORT = Number(process.env.PORT || 4321);
 const cliHostIp = process.argv
@@ -41,12 +42,22 @@ interface ConnectedClient {
   ws: WebSocket;
   sessionId: string;
   sessionToken: string;
+  deviceId: string;
   role: ClientRole;
   deviceLabel: string;
+  remembered: boolean;
   connectedAtMs: number;
   lastRttMs: number | null;
+  lastSequence: number;
   pendingPings: Map<string, number>;
 }
+
+interface PendingSocketEntry {
+  ws: WebSocket;
+  request: PendingApproval;
+}
+
+import fs from 'node:fs';
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -62,56 +73,24 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
+const storage = new NotebookStorage(DATA_DIR, LEGACY_PHASE0_FILE);
 const doc = new NotebookDocument();
 const dedup = new OperationDeduplicator(20_000);
-const pairing = new PairingManager(PAIRING_TTL_MS);
+const pairing = new PairingManager(PAIRING_TTL_MS, Date.now(), storage);
 const clients = new Map<string, ConnectedClient>();
+const pendingSockets = new Map<string, PendingSocketEntry>();
 
 let selectedIp = detectLanCandidates(ENV_HOST_IP)[0].address;
-let persistTimer: NodeJS.Timeout | null = null;
 let lastPrintedToken = '';
 
-function loadNotebookFromDisk(): void {
-  try {
-    if (!fs.existsSync(NOTEBOOK_FILE)) return;
-    const raw = fs.readFileSync(NOTEBOOK_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as SerializedNotebookState;
-    if (parsed && Array.isArray(parsed.strokes)) {
-      doc.hydrate(parsed);
-      console.log(
-        `[storage] Loaded ${doc.getCommittedStrokes().length} committed strokes (rev ${doc.revision}) from ${NOTEBOOK_FILE}`,
-      );
-    }
-  } catch (err) {
-    console.error('[storage] Failed to load notebook file; keeping empty state:', err);
+function initActiveNotebook(): void {
+  const activeId = storage.getActiveNotebookId();
+  const opened = storage.openNotebook(activeId, doc);
+  if (opened) {
+    console.log(
+      `[storage] Active notebook "${opened.summary.title}" (${opened.summary.id}) — ${opened.summary.strokeCount} strokes, rev ${opened.summary.revision}${opened.recovered ? ' [RECOVERED FROM CRASH JOURNAL]' : ''}`,
+    );
   }
-}
-
-function flushNotebookToDisk(): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmpFile = `${NOTEBOOK_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(doc.serialize()), 'utf8');
-    fs.renameSync(tmpFile, NOTEBOOK_FILE);
-  } catch (err) {
-    console.error('[storage] Atomic save failed:', err);
-  }
-}
-
-function schedulePersist(immediate = false): void {
-  if (immediate) {
-    if (persistTimer) {
-      clearTimeout(persistTimer);
-      persistTimer = null;
-    }
-    flushNotebookToDisk();
-    return;
-  }
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    flushNotebookToDisk();
-  }, 250);
 }
 
 function buildPairingInfo(): PairingInfo {
@@ -128,6 +107,7 @@ function buildPairingInfo(): PairingInfo {
       deviceLabel: c.deviceLabel,
       connectedAtMs: c.connectedAtMs,
       rttMs: c.lastRttMs,
+      remembered: c.remembered,
     }));
 
   return {
@@ -142,6 +122,7 @@ function buildPairingInfo(): PairingInfo {
     port: PORT,
     phoneUrl,
     connectedPhones,
+    pendingRequests: pairing.listPendingApprovals(),
   };
 }
 
@@ -161,15 +142,21 @@ function broadcast(msg: ServerMessage, excludeSessionId?: string): void {
   }
 }
 
-function broadcastPairingStatus(): void {
-  const info = buildPairingInfo();
-  const msg: ServerMessage = { type: 'pairing:status', pairing: info };
+function broadcastToDesktops(msg: ServerMessage): void {
   const payload = JSON.stringify(msg);
   for (const client of clients.values()) {
     if (client.role === 'desktop' && client.ws.readyState === WebSocket.OPEN) {
       client.ws.send(payload);
     }
   }
+}
+
+function broadcastPairingStatus(): void {
+  broadcastToDesktops({ type: 'pairing:status', pairing: buildPairingInfo() });
+}
+
+function broadcastNotebookStatus(): void {
+  broadcastToDesktops({ type: 'notebook:status', notebook: storage.getStatusInfo() });
 }
 
 function sendError(
@@ -179,6 +166,71 @@ function sendError(
   operationId?: string,
 ): void {
   sendJson(ws, { type: 'error', code, message, operationId });
+}
+
+function finalizeClientSession(params: {
+  ws: WebSocket;
+  role: ClientRole;
+  sessionToken: string;
+  deviceId: string;
+  deviceLabel: string;
+  remembered: boolean;
+  remoteIp: string | undefined;
+  attach: (client: ConnectedClient) => void;
+}): void {
+  const sessionId = `${params.role}-${params.sessionToken.slice(0, 8)}`;
+  const old = clients.get(sessionId);
+  if (old && old.ws !== params.ws) {
+    old.ws.close(4000, 'Replaced by reconnect');
+  }
+
+  const now = Date.now();
+  const client: ConnectedClient = {
+    ws: params.ws,
+    sessionId,
+    sessionToken: params.sessionToken,
+    deviceId: params.deviceId,
+    role: params.role,
+    deviceLabel: params.deviceLabel,
+    remembered: params.remembered,
+    connectedAtMs: now,
+    lastRttMs: null,
+    lastSequence: dedup.getNextSequence(sessionId),
+    pendingPings: new Map(),
+  };
+
+  clients.set(sessionId, client);
+  params.attach(client);
+
+  storage.recordSessionConnect({
+    sessionId,
+    deviceId: params.deviceId,
+    role: params.role,
+    connectedAtMs: now,
+    ip: params.remoteIp,
+  });
+
+  sendJson(params.ws, {
+    type: 'session:welcome',
+    protocolVersion: PROTOCOL_VERSION,
+    sessionId,
+    sessionToken: params.sessionToken,
+    role: params.role,
+    serverTimeMs: now,
+    nextSequence: dedup.getNextSequence(sessionId),
+    snapshot: doc.getSnapshot(),
+    pairing: params.role === 'desktop' ? buildPairingInfo() : undefined,
+    notebook: params.role === 'desktop' ? storage.getStatusInfo() : undefined,
+  });
+
+  if (params.role === 'phone') {
+    console.log(
+      `[ws] Phone connected: "${params.deviceLabel}" (${params.remoteIp})${params.remembered ? ' [remembered]' : ''}`,
+    );
+    broadcastPairingStatus();
+  } else {
+    console.log(`[ws] Desktop connected: "${params.deviceLabel}"`);
+  }
 }
 
 function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage): void {
@@ -200,6 +252,31 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       client.pendingPings.delete(msg.pingId);
       client.lastRttMs = Math.max(0, serverReceivedAtMs - sent);
     }
+    return;
+  }
+
+  // Ephemeral live remote cursor / aim pointer — NEVER persisted, NEVER acked!
+  if (msg.type === 'cursor:move') {
+    broadcast(
+      {
+        type: 'cursor:move',
+        cursor: {
+          sessionId: client.sessionId,
+          deviceLabel: client.deviceLabel,
+          x: msg.x,
+          y: msg.y,
+          tool: msg.tool,
+          color: msg.color,
+          size: msg.size,
+        },
+      },
+      client.sessionId,
+    );
+    return;
+  }
+
+  if (msg.type === 'cursor:hide') {
+    broadcast({ type: 'cursor:hide', sessionId: client.sessionId }, client.sessionId);
     return;
   }
 
@@ -234,13 +311,101 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     return;
   }
 
-  if (msg.type === 'session:hello') {
-    // Already authenticated; ignore duplicate hello safely.
+  if (msg.type === 'pairing:decision') {
+    if (client.role !== 'desktop') {
+      sendError(client.ws, 'FORBIDDEN', 'Only the desktop host can approve pairing requests.');
+      return;
+    }
+    const pending = pendingSockets.get(msg.requestId);
+    const reqInfo = pairing.resolveApproval(msg.requestId);
+    pendingSockets.delete(msg.requestId);
+    if (!pending || !reqInfo) {
+      broadcastPairingStatus();
+      return;
+    }
+    if (!msg.approved) {
+      sendError(
+        pending.ws,
+        'PAIRING_REJECTED',
+        'Pairing request was rejected on the Windows laptop.',
+      );
+      pending.ws.close(4003, 'PAIRING_REJECTED');
+      broadcastPairingStatus();
+      return;
+    }
+    const sessionToken = pairing.issueSession(
+      reqInfo.role,
+      reqInfo.deviceId,
+      reqInfo.deviceLabel,
+      msg.remember,
+    );
+    finalizeClientSession({
+      ws: pending.ws,
+      role: reqInfo.role,
+      sessionToken,
+      deviceId: reqInfo.deviceId,
+      deviceLabel: reqInfo.deviceLabel,
+      remembered: msg.remember,
+      remoteIp: reqInfo.remoteIp,
+      attach: (attached) => {
+        (pending.ws as WebSocket & { __snClient?: ConnectedClient }).__snClient = attached;
+      },
+    });
+    broadcastPairingStatus();
     return;
   }
 
-  // Operation messages require UUID operationId + monotonic sequence deduplication
+  // ---------- Notebook Management (Desktop Host Only) ----------
+  if (msg.type === 'notebook:create') {
+    if (client.role !== 'desktop') {
+      sendError(client.ws, 'FORBIDDEN', 'Only the desktop host can create notebooks.');
+      return;
+    }
+    storage.compactNotebook(doc);
+    const created = storage.createNotebook(msg.title, undefined, true);
+    storage.openNotebook(created.id, doc);
+    broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: Date.now() });
+    broadcastNotebookStatus();
+    return;
+  }
+
+  if (msg.type === 'notebook:open') {
+    if (client.role !== 'desktop') {
+      sendError(client.ws, 'FORBIDDEN', 'Only the desktop host can switch notebooks.');
+      return;
+    }
+    storage.compactNotebook(doc);
+    const opened = storage.openNotebook(msg.notebookId, doc);
+    if (!opened) {
+      sendError(client.ws, 'NOTEBOOK_NOT_FOUND', 'Notebook could not be found.');
+      return;
+    }
+    broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: Date.now() });
+    broadcastNotebookStatus();
+    return;
+  }
+
+  if (msg.type === 'notebook:rename') {
+    if (client.role !== 'desktop') {
+      sendError(client.ws, 'FORBIDDEN', 'Only the desktop host can rename notebooks.');
+      return;
+    }
+    const updated = storage.renameNotebook(msg.notebookId, msg.title);
+    if (!updated) {
+      sendError(client.ws, 'NOTEBOOK_NOT_FOUND', 'Notebook could not be found.');
+      return;
+    }
+    broadcastNotebookStatus();
+    return;
+  }
+
+  if (msg.type === 'session:hello') {
+    return;
+  }
+
+  // ---------- Operation Dedup + Sequence Tracking ----------
   const dedupCheck = dedup.checkAndRecord(client.sessionId, msg.operationId, msg.sequence);
+  client.lastSequence = Math.max(client.lastSequence, msg.sequence);
   if (dedupCheck.isDuplicate) {
     sendJson(client.ws, {
       type: 'ack',
@@ -351,7 +516,14 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         });
         return;
       }
-      schedulePersist(false);
+      // DURABILITY GUARANTEE: fsync committed stroke to journal.jsonl BEFORE ack!
+      storage.clearRecoveredFlag();
+      storage.recordDurableOp(doc, {
+        kind: 'commit-stroke',
+        revision: doc.revision,
+        ts: Date.now(),
+        stroke: committed,
+      });
       const serverSentAtMs = Date.now();
       broadcast(
         {
@@ -370,12 +542,18 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         revision: doc.revision,
         serverTimeMs: serverSentAtMs,
       });
+      broadcastNotebookStatus();
       return;
     }
 
     case 'object:erase': {
       doc.eraseStrokes(msg.strokeIds);
-      schedulePersist(false);
+      storage.recordDurableOp(doc, {
+        kind: 'erase-strokes',
+        revision: doc.revision,
+        ts: Date.now(),
+        strokeIds: msg.strokeIds,
+      });
       const serverSentAtMs = Date.now();
       broadcast(
         {
@@ -386,6 +564,45 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         },
         client.sessionId,
       );
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: serverSentAtMs,
+      });
+      broadcastNotebookStatus();
+      return;
+    }
+
+    case 'object:erase-area': {
+      const result = doc.eraseArea(msg.cx, msg.cy, msg.radius);
+      if (result.removedStrokeIds.length > 0) {
+        storage.recordDurableOp(doc, {
+          kind: 'erase-area',
+          revision: doc.revision,
+          ts: Date.now(),
+          removedStrokeIds: result.removedStrokeIds,
+          addedStrokes: result.addedStrokes,
+        });
+      }
+      const serverSentAtMs = Date.now();
+      if (result.removedStrokeIds.length > 0) {
+        broadcast({
+          type: 'object:erase-area-applied',
+          operationId: msg.operationId,
+          sequence: msg.sequence,
+          sentAtMs: msg.sentAtMs,
+          clockOffsetMs: msg.clockOffsetMs,
+          removedStrokeIds: result.removedStrokeIds,
+          addedStrokes: result.addedStrokes,
+          ...baseMeta,
+          revision: doc.revision,
+          serverSentAtMs,
+        });
+        broadcastNotebookStatus();
+      }
       sendJson(client.ws, {
         type: 'ack',
         operationId: msg.operationId,
@@ -399,7 +616,12 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
 
     case 'history:undo': {
       doc.undo();
-      schedulePersist(false);
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: Date.now(),
+        state: doc.serialize(),
+      });
       const serverSentAtMs = Date.now();
       broadcast({
         type: 'history:sync',
@@ -414,12 +636,18 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         revision: doc.revision,
         serverTimeMs: serverSentAtMs,
       });
+      broadcastNotebookStatus();
       return;
     }
 
     case 'history:redo': {
       doc.redo();
-      schedulePersist(false);
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: Date.now(),
+        state: doc.serialize(),
+      });
       const serverSentAtMs = Date.now();
       broadcast({
         type: 'history:sync',
@@ -434,12 +662,18 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         revision: doc.revision,
         serverTimeMs: serverSentAtMs,
       });
+      broadcastNotebookStatus();
       return;
     }
 
     case 'canvas:background': {
       doc.setBackground(msg.background);
-      schedulePersist(false);
+      storage.recordDurableOp(doc, {
+        kind: 'set-background',
+        revision: doc.revision,
+        ts: Date.now(),
+        background: msg.background,
+      });
       const serverSentAtMs = Date.now();
       broadcast(
         {
@@ -458,6 +692,7 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         revision: doc.revision,
         serverTimeMs: serverSentAtMs,
       });
+      broadcastNotebookStatus();
       return;
     }
   }
@@ -507,13 +742,18 @@ const server = http.createServer(async (req, res) => {
     const pathname = reqUrl.pathname;
 
     if (pathname === '/api/health') {
+      const nb = storage.getStatusInfo();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: true,
+          phase: 1,
           protocolVersion: PROTOCOL_VERSION,
           revision: doc.revision,
-          committedStrokes: doc.getCommittedStrokes().length,
+          committedStrokes: doc.getCommittedCount(),
+          activeNotebook: nb.activeNotebook.title,
+          saveStatus: nb.saveStatus,
+          recoveredFromCrash: nb.recoveredFromCrash,
           connectedClients: clients.size,
           selectedIp,
           port: PORT,
@@ -523,7 +763,6 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/pairing') {
-      // Only allow the local laptop host to query active QR pairing tokens
       if (!isLoopbackAddress(req.socket.remoteAddress)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Pairing endpoint is restricted to localhost.' }));
@@ -543,7 +782,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Serve Phone PWA under /phone
     if (pathname === '/phone') {
       res.writeHead(302, { Location: `/phone/${reqUrl.search}` });
       res.end();
@@ -558,7 +796,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Serve Desktop Smartboard under /
     const subPath = pathname === '/' ? 'index.html' : pathname.slice(1);
     if (serveStaticFile(res, DESKTOP_DIST, subPath, true)) return;
 
@@ -571,7 +808,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Disable Nagle's algorithm immediately on all incoming TCP sockets for minimal hotspot latency
+// Disable Nagle's algorithm immediately on all incoming TCP sockets
 server.on('connection', (socket) => {
   socket.setNoDelay(true);
 });
@@ -579,18 +816,18 @@ server.on('connection', (socket) => {
 const wss = new WebSocketServer({
   server,
   path: '/ws',
-  maxPayload: 1024 * 1024,
+  maxPayload: 2 * 1024 * 1024,
   perMessageDeflate: false,
 });
 
 wss.on('connection', (ws, req) => {
-  // Explicitly ensure TCP_NODELAY on every WebSocket socket
   req.socket.setNoDelay(true);
-  const remoteIp = req.socket.remoteAddress;
-  let activeClient: ConnectedClient | null = null;
+  const remoteIp = req.socket.remoteAddress ?? 'unknown';
+  const taggedWs = ws as WebSocket & { __snClient?: ConnectedClient };
+  let activePendingReqId: string | null = null;
 
   const authTimer = setTimeout(() => {
-    if (!activeClient && ws.readyState === WebSocket.OPEN) {
+    if (!taggedWs.__snClient && !activePendingReqId && ws.readyState === WebSocket.OPEN) {
       sendError(ws, 'UNAUTHORIZED', 'Authentication timeout.');
       ws.close(4001, 'Auth timeout');
     }
@@ -611,90 +848,122 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    const activeClient = taggedWs.__snClient;
     if (!activeClient) {
+      if (activePendingReqId) {
+        sendError(ws, 'UNAUTHORIZED', 'Waiting for pairing approval on the laptop.');
+        return;
+      }
+
       if (msg.type !== 'session:hello') {
         sendError(ws, 'UNAUTHORIZED', 'First message must be session:hello.');
         return;
       }
 
-      let sessionToken: string | null = null;
-      let sessionId = `sess-${Math.random().toString(36).slice(2, 10)}`;
+      const deviceId = msg.deviceId || `dev-${Math.random().toString(36).slice(2, 12)}`;
 
       if (msg.role === 'desktop') {
-        // Desktop host connects from loopback (or valid prior session token)
         if (!isLoopbackAddress(remoteIp)) {
           sendError(ws, 'FORBIDDEN', 'Desktop role is only allowed from the host laptop.');
           ws.close(4003, 'Forbidden');
           return;
         }
+        clearTimeout(authTimer);
         const existing = pairing.validateSessionToken(msg.sessionToken, 'desktop');
-        sessionToken = existing ? existing.sessionToken : pairing.issueSession('desktop', msg.deviceLabel);
-      } else {
-        // Phone must present either a valid existing sessionToken (reconnect) or a live one-time pairingToken
-        const existing = pairing.validateSessionToken(msg.sessionToken, 'phone');
-        if (existing) {
-          sessionToken = existing.sessionToken;
-        } else if (msg.pairingToken) {
-          const redeemed = pairing.redeemPairingToken(
-            msg.pairingToken,
-            'phone',
-            msg.deviceLabel,
-          );
-          if (!redeemed.ok) {
-            sendError(ws, redeemed.code, redeemed.message);
-            ws.close(4002, redeemed.code);
-            return;
-          }
-          sessionToken = redeemed.sessionToken;
-        } else {
-          sendError(
-            ws,
-            'UNAUTHORIZED',
-            'Missing pairing token. Scan the QR code shown on the laptop.',
-          );
-          ws.close(4002, 'Missing token');
-          return;
-        }
+        const sessionToken = existing
+          ? existing.sessionToken
+          : pairing.issueSession('desktop', deviceId, msg.deviceLabel, true);
+        finalizeClientSession({
+          ws,
+          role: 'desktop',
+          sessionToken,
+          deviceId,
+          deviceLabel: msg.deviceLabel,
+          remembered: true,
+          remoteIp,
+          attach: (attached) => {
+            taggedWs.__snClient = attached;
+          },
+        });
+        return;
+      }
+
+      // Phone reconnect with valid existing sessionToken (issued previously after approval)
+      const existingToken = pairing.validateSessionToken(msg.sessionToken, 'phone');
+      if (existingToken) {
+        clearTimeout(authTimer);
+        finalizeClientSession({
+          ws,
+          role: 'phone',
+          sessionToken: existingToken.sessionToken,
+          deviceId: existingToken.deviceId,
+          deviceLabel: msg.deviceLabel || existingToken.deviceLabel,
+          remembered: existingToken.remembered,
+          remoteIp,
+          attach: (attached) => {
+            taggedWs.__snClient = attached;
+          },
+        });
+        return;
+      }
+
+      // Phone reconnect as a remembered device by deviceId (e.g., after localStorage wipe/new tab? only if explicitly remembered!)
+      const remembered = pairing.findRememberedDevice(msg.deviceId, 'phone');
+      if (remembered && !msg.pairingToken) {
+        clearTimeout(authTimer);
+        finalizeClientSession({
+          ws,
+          role: 'phone',
+          sessionToken: remembered.sessionToken,
+          deviceId: remembered.deviceId,
+          deviceLabel: msg.deviceLabel || remembered.deviceLabel,
+          remembered: true,
+          remoteIp,
+          attach: (attached) => {
+            taggedWs.__snClient = attached;
+          },
+        });
+        return;
+      }
+
+      // New phone with one-time QR pairing token -> REQUIRE EXPLICIT APPROVAL on laptop!
+      if (!msg.pairingToken) {
+        sendError(
+          ws,
+          'UNAUTHORIZED',
+          'Missing pairing token. Scan the QR code shown on the laptop.',
+        );
+        ws.close(4002, 'Missing token');
+        return;
+      }
+
+      const check = pairing.consumePairingTokenForApproval(
+        msg.pairingToken,
+        'phone',
+        deviceId,
+        msg.deviceLabel,
+        remoteIp,
+      );
+      if (!check.ok) {
+        sendError(ws, check.code, check.message);
+        ws.close(4002, check.code);
+        return;
       }
 
       clearTimeout(authTimer);
-      sessionId = `${msg.role}-${sessionToken.slice(0, 8)}`;
-      // Replace stale socket if same session reconnected
-      const old = clients.get(sessionId);
-      if (old && old.ws !== ws) {
-        old.ws.close(4000, 'Replaced by reconnect');
-      }
-
-      activeClient = {
-        ws,
-        sessionId,
-        sessionToken,
-        role: msg.role,
-        deviceLabel: msg.deviceLabel,
-        connectedAtMs: Date.now(),
-        lastRttMs: null,
-        pendingPings: new Map(),
-      };
-      clients.set(sessionId, activeClient);
+      activePendingReqId = check.request.requestId;
+      pendingSockets.set(activePendingReqId, { ws, request: check.request });
 
       sendJson(ws, {
-        type: 'session:welcome',
-        protocolVersion: PROTOCOL_VERSION,
-        sessionId,
-        sessionToken,
-        role: msg.role,
-        serverTimeMs: Date.now(),
-        nextSequence: dedup.getNextSequence(sessionId),
-        snapshot: doc.getSnapshot(),
-        pairing: msg.role === 'desktop' ? buildPairingInfo() : undefined,
+        type: 'pairing:pending',
+        requestId: check.request.requestId,
+        message: 'Tap Approve on the Windows laptop to finish pairing.',
       });
-
-      if (msg.role === 'phone') {
-        console.log(`[ws] Phone paired: "${msg.deviceLabel}" (${remoteIp})`);
-        broadcastPairingStatus();
-      } else {
-        console.log(`[ws] Desktop connected: "${msg.deviceLabel}"`);
-      }
+      broadcastToDesktops({ type: 'pairing:request', request: check.request });
+      broadcastPairingStatus();
+      console.log(
+        `[pairing] Approval requested by "${msg.deviceLabel}" (${remoteIp}) [${check.request.requestId}]`,
+      );
       return;
     }
 
@@ -703,9 +972,17 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     clearTimeout(authTimer);
+    if (activePendingReqId && pendingSockets.has(activePendingReqId)) {
+      pendingSockets.delete(activePendingReqId);
+      pairing.resolveApproval(activePendingReqId);
+      broadcastPairingStatus();
+    }
+    const activeClient = taggedWs.__snClient;
     if (activeClient && clients.get(activeClient.sessionId)?.ws === ws) {
       clients.delete(activeClient.sessionId);
+      storage.recordSessionDisconnect(activeClient.sessionId, activeClient.lastSequence);
       console.log(`[ws] Disconnected: ${activeClient.role} "${activeClient.deviceLabel}"`);
+      broadcast({ type: 'cursor:hide', sessionId: activeClient.sessionId });
       if (activeClient.role === 'phone') {
         broadcastPairingStatus();
       }
@@ -713,7 +990,6 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-// Periodically rotate expired pairing tokens and push updates to desktop UI
 setInterval(() => {
   const info = buildPairingInfo();
   if (info.token !== lastPrintedToken) {
@@ -722,43 +998,39 @@ setInterval(() => {
   }
 }, 5_000);
 
-// Clean shutdown persistence
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
-    console.log(`\n[host] Shutting down (${sig}), saving active notebook...`);
-    schedulePersist(true);
+    console.log(`\n[host] Shutting down (${sig}), compacting active notebook...`);
+    try {
+      storage.compactNotebook(doc);
+      storage.close();
+    } catch (err) {
+      console.error('[host] Error during shutdown compaction:', err);
+    }
     process.exit(0);
   });
 }
 
-loadNotebookFromDisk();
+initActiveNotebook();
 
 server.listen(PORT, '0.0.0.0', async () => {
   const info = buildPairingInfo();
   lastPrintedToken = info.token;
+  const nb = storage.getStatusInfo();
 
   console.log('\n============================================================');
-  console.log(' SmartNotebook Local Host (Phase 0)');
+  console.log(' SmartNotebook Local Host (Phase 1 — Core Drawing MVP)');
   console.log('============================================================');
+  console.log(` Active Notebook   : ${nb.activeNotebook.title} (${nb.activeNotebook.id})`);
+  console.log(` Data Directory    : ${DATA_DIR}`);
+  console.log(` SQLite DB         : ${storage.dbPath}`);
   console.log(` Laptop Smartboard : http://localhost:${PORT}`);
-  console.log(` Active LAN IP     : ${info.selectedIp}`);
-  console.log(' All LAN Candidates:');
-  for (const c of info.candidateIps) {
-    console.log(`   - ${c.address} (${c.interfaceName})${c.preferred ? ' [ACTIVE]' : ''}`);
-  }
   console.log(` Phone Pairing URL : ${info.phoneUrl}`);
-  console.log(` Storage Journal   : ${NOTEBOOK_FILE}`);
-  console.log('------------------------------------------------------------');
-  console.log(' Scan this QR code on your Android phone (same Wi-Fi / Hotspot):');
+  console.log('============================================================\n');
   try {
     const asciiQr = await QRCode.toString(info.phoneUrl, { type: 'terminal', small: true });
     console.log(asciiQr);
   } catch {
-    console.log(' (Open the Desktop URL above to display the QR code modal.)');
+    // ignore terminal QR error
   }
-  console.log(' Windows Firewall (Admin PowerShell if phone cannot connect):');
-  console.log(
-    `   New-NetFirewallRule -DisplayName "SmartNotebook Local Phase 0 (TCP ${PORT})" -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${PORT} -Profile Private`,
-  );
-  console.log('============================================================\n');
 });

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import type { ClientRole, PairingRequestInfo } from '@smartnotebook/shared-protocol';
+import type { NotebookStorage, StoredDeviceRecord } from './storage.js';
 
 export interface ActivePairingToken {
   token: string;
@@ -9,8 +11,10 @@ export interface ActivePairingToken {
 
 export interface SessionRecord {
   sessionToken: string;
-  role: 'desktop' | 'phone';
+  deviceId: string;
+  role: ClientRole;
   deviceLabel: string;
+  remembered: boolean;
   createdAtMs: number;
 }
 
@@ -18,18 +22,24 @@ export type TokenRedeemResult =
   | { ok: true; sessionToken: string }
   | { ok: false; code: 'TOKEN_INVALID' | 'TOKEN_EXPIRED'; message: string };
 
+export interface PendingApproval extends PairingRequestInfo {
+  role: ClientRole;
+}
+
 /**
- * Manages short-lived, single-use QR pairing tokens and persistent
- * per-device session tokens so paired phones can reconnect automatically
- * over spotty Wi-Fi without rescanning a QR code.
+ * Manages short-lived, single-use QR pairing tokens, explicit desktop pairing
+ * approvals, and SQLite-persisted remembered device session tokens.
  */
 export class PairingManager {
   private readonly ttlMs: number;
   private activeToken: ActivePairingToken;
   private readonly sessions = new Map<string, SessionRecord>();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly storage?: NotebookStorage;
 
-  constructor(ttlMs = 120_000, nowMs = Date.now()) {
+  constructor(ttlMs = 120_000, nowMs = Date.now(), storage?: NotebookStorage) {
     this.ttlMs = ttlMs;
+    this.storage = storage;
     this.activeToken = this.generateToken(nowMs);
   }
 
@@ -54,12 +64,18 @@ export class PairingManager {
     return this.activeToken;
   }
 
-  redeemPairingToken(
+  /**
+   * Validates and consumes a one-time pairing token without immediately granting access
+   * (used before explicit laptop Approve/Reject prompt).
+   */
+  consumePairingTokenForApproval(
     token: string,
-    role: 'desktop' | 'phone',
+    role: ClientRole,
+    deviceId: string,
     deviceLabel: string,
+    remoteIp: string,
     nowMs = Date.now(),
-  ): TokenRedeemResult {
+  ): { ok: true; request: PendingApproval } | { ok: false; code: 'TOKEN_INVALID' | 'TOKEN_EXPIRED'; message: string } {
     if (token !== this.activeToken.token || this.activeToken.used) {
       return {
         ok: false,
@@ -78,32 +94,130 @@ export class PairingManager {
     }
 
     this.activeToken.used = true;
-    // Rotate immediately so a second device gets its own fresh one-time token.
     this.activeToken = this.generateToken(nowMs);
 
-    const sessionToken = this.issueSession(role, deviceLabel, nowMs);
+    const request: PendingApproval = {
+      requestId: `req-${crypto.randomBytes(6).toString('hex')}`,
+      deviceId,
+      deviceLabel,
+      role,
+      remoteIp,
+      requestedAtMs: nowMs,
+    };
+    this.pendingApprovals.set(request.requestId, request);
+    return { ok: true, request };
+  }
+
+  resolveApproval(requestId: string): PendingApproval | null {
+    const req = this.pendingApprovals.get(requestId) ?? null;
+    if (req) this.pendingApprovals.delete(requestId);
+    return req;
+  }
+
+  listPendingApprovals(): PairingRequestInfo[] {
+    return Array.from(this.pendingApprovals.values()).map(
+      ({ requestId, deviceId, deviceLabel, remoteIp, requestedAtMs }) => ({
+        requestId,
+        deviceId,
+        deviceLabel,
+        remoteIp,
+        requestedAtMs,
+      }),
+    );
+  }
+
+  redeemPairingToken(
+    token: string,
+    role: ClientRole,
+    deviceLabel: string,
+    nowMs = Date.now(),
+  ): TokenRedeemResult {
+    const res = this.consumePairingTokenForApproval(
+      token,
+      role,
+      `dev-${crypto.randomBytes(6).toString('hex')}`,
+      deviceLabel,
+      'local',
+      nowMs,
+    );
+    if (!res.ok) return res;
+    this.resolveApproval(res.request.requestId);
+    const sessionToken = this.issueSession(role, res.request.deviceId, deviceLabel, false, nowMs);
     return { ok: true, sessionToken };
   }
 
-  issueSession(role: 'desktop' | 'phone', deviceLabel: string, nowMs = Date.now()): string {
+  issueSession(
+    role: ClientRole,
+    deviceId: string,
+    deviceLabel: string,
+    remembered = false,
+    nowMs = Date.now(),
+  ): string {
     const sessionToken = crypto.randomBytes(18).toString('base64url');
-    this.sessions.set(sessionToken, {
+    const rec: SessionRecord = {
       sessionToken,
+      deviceId,
       role,
       deviceLabel,
+      remembered,
       createdAtMs: nowMs,
-    });
+    };
+    this.sessions.set(sessionToken, rec);
+
+    if (this.storage) {
+      const stored: StoredDeviceRecord = {
+        sessionToken,
+        deviceId,
+        deviceLabel,
+        role,
+        remembered,
+        createdAtMs: nowMs,
+        lastSeenAtMs: nowMs,
+      };
+      this.storage.savePairedDevice(stored);
+    }
     return sessionToken;
   }
 
   validateSessionToken(
     sessionToken: string | undefined,
-    expectedRole: 'desktop' | 'phone',
+    expectedRole: ClientRole,
   ): SessionRecord | null {
     if (!sessionToken) return null;
-    const rec = this.sessions.get(sessionToken);
-    if (!rec) return null;
-    if (rec.role !== expectedRole) return null;
+    const mem = this.sessions.get(sessionToken);
+    if (mem && mem.role === expectedRole) return mem;
+
+    if (this.storage) {
+      const stored = this.storage.findDeviceByToken(sessionToken, expectedRole);
+      if (stored) {
+        const rec: SessionRecord = {
+          sessionToken: stored.sessionToken,
+          deviceId: stored.deviceId,
+          role: stored.role,
+          deviceLabel: stored.deviceLabel,
+          remembered: stored.remembered,
+          createdAtMs: stored.createdAtMs,
+        };
+        this.sessions.set(sessionToken, rec);
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  findRememberedDevice(deviceId: string | undefined, expectedRole: ClientRole): SessionRecord | null {
+    if (!deviceId || !this.storage) return null;
+    const stored = this.storage.findRememberedDeviceById(deviceId, expectedRole);
+    if (!stored) return null;
+    const rec: SessionRecord = {
+      sessionToken: stored.sessionToken,
+      deviceId: stored.deviceId,
+      role: stored.role,
+      deviceLabel: stored.deviceLabel,
+      remembered: true,
+      createdAtMs: stored.createdAtMs,
+    };
+    this.sessions.set(rec.sessionToken, rec);
     return rec;
   }
 }

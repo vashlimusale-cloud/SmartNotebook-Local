@@ -671,6 +671,32 @@ export class NotebookStorage {
     return this.rowToDevice(row);
   }
 
+  listTrustedDevices(role: ClientRole = 'phone'): StoredDeviceRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM paired_devices
+         WHERE role = ? AND remembered = 1
+         ORDER BY last_seen_at_ms DESC`,
+      )
+      .all(role) as unknown as DeviceRow[];
+    // Deduplicate by device_id keeping the most recently seen token
+    const seen = new Set<string>();
+    const out: StoredDeviceRecord[] = [];
+    for (const row of rows) {
+      if (seen.has(row.device_id)) continue;
+      seen.add(row.device_id);
+      out.push(this.rowToDevice(row));
+    }
+    return out;
+  }
+
+  revokeDevice(deviceId: string): number {
+    const res = this.db
+      .prepare('DELETE FROM paired_devices WHERE device_id = ?')
+      .run(deviceId) as { changes?: number };
+    return Number(res.changes ?? 0);
+  }
+
   recordSessionConnect(params: {
     sessionId: string;
     deviceId: string;

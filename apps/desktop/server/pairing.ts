@@ -220,4 +220,43 @@ export class PairingManager {
     this.sessions.set(rec.sessionToken, rec);
     return rec;
   }
+
+  listTrustedDevices(role: ClientRole = 'phone'): Array<{
+    deviceId: string;
+    deviceLabel: string;
+    remembered: boolean;
+    lastSeenAtMs: number;
+  }> {
+    if (this.storage) {
+      return this.storage.listTrustedDevices(role).map((d) => ({
+        deviceId: d.deviceId,
+        deviceLabel: d.deviceLabel,
+        remembered: d.remembered,
+        lastSeenAtMs: d.lastSeenAtMs,
+      }));
+    }
+    return Array.from(this.sessions.values())
+      .filter((s) => s.role === role && s.remembered)
+      .map((s) => ({
+        deviceId: s.deviceId,
+        deviceLabel: s.deviceLabel,
+        remembered: s.remembered,
+        lastSeenAtMs: s.createdAtMs,
+      }));
+  }
+
+  revokeDevice(deviceId: string): boolean {
+    let removed = false;
+    for (const [token, rec] of this.sessions.entries()) {
+      if (rec.deviceId === deviceId) {
+        this.sessions.delete(token);
+        removed = true;
+      }
+    }
+    if (this.storage) {
+      const count = this.storage.revokeDevice(deviceId);
+      if (count > 0) removed = true;
+    }
+    return removed;
+  }
 }

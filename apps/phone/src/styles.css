@@ -235,6 +235,211 @@ body,
   color: #0f172a;
 }
 
+/* Phase 2.5: Phone Slide-Out Drawer & Chips */
+.pad-upload-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+}
+
+.pad-tool-row {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.pad-tool-row::-webkit-scrollbar {
+  display: none;
+}
+
+.pdrawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.4);
+  z-index: 60;
+  display: flex;
+}
+
+.pdrawer {
+  width: min(310px, 86vw);
+  height: 100%;
+  background: #fff;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  box-shadow: 12px 0 36px rgba(15, 23, 42, 0.25);
+}
+
+.pdrawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 15px;
+}
+
+.pdrawer-close {
+  border: none;
+  background: #f1f5f9;
+  border-radius: 8px;
+  padding: 6px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pdrawer-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.pdrawer-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: #64748b;
+}
+
+.pdrawer-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  padding: 10px 12px;
+  border-radius: 11px;
+}
+
+.pdrawer-add-row {
+  display: flex;
+  gap: 6px;
+}
+.pdrawer-add-row input {
+  flex: 1;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.pdrawer-add-row button {
+  width: 34px;
+  border: none;
+  border-radius: 8px;
+  background: var(--bar);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pdrawer-add-row button:disabled {
+  opacity: 0.35;
+}
+
+.pdrawer-layers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.pdrawer-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #f8fafc;
+}
+.pdrawer-layer-row.active {
+  border-color: var(--accent);
+  background: #eff6ff;
+}
+.pdrawer-layer-name {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 600;
+}
+.pdrawer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.pdrawer-dot.active {
+  background: var(--accent);
+}
+.pdrawer-icon-btn {
+  border: none;
+  background: transparent;
+  color: #334155;
+  padding: 5px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pdrawer-seg {
+  display: flex;
+  gap: 3px;
+  background: #f1f5f9;
+  padding: 3px;
+  border-radius: 9px;
+}
+.pdrawer-seg button {
+  flex: 1;
+  border: none;
+  background: transparent;
+  padding: 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+.pdrawer-seg button.active {
+  background: var(--bar);
+  color: #fff;
+}
+
+.pdrawer-toggle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.pdrawer-toggle-btn.active {
+  border-color: var(--accent);
+  background: #eff6ff;
+  color: var(--accent);
+}
+
 .pad-slider-wrap {
   display: inline-flex;
   align-items: center;

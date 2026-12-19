@@ -1,0 +1,211 @@
+import {
+  Activity,
+  BookOpen,
+  Grid3X3,
+  Layers,
+  QrCode,
+  ShieldCheck,
+  Smartphone,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  CanvasBackground,
+  InkStyle,
+  NotebookStatusInfo,
+  PairingInfo,
+} from '@smartnotebook/shared-protocol';
+
+interface SidebarDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  notebookStatus: NotebookStatusInfo | null;
+  onOpenNotebooks: () => void;
+  background: CanvasBackground;
+  onBackgroundChange: (bg: CanvasBackground) => void;
+  inkStyle: InkStyle;
+  onInkStyleChange: (style: InkStyle) => void;
+  layerCount: number;
+  showLayers: boolean;
+  onToggleLayers: () => void;
+  showHud: boolean;
+  onToggleHud: () => void;
+  pairingInfo: PairingInfo | null;
+  onOpenPairing: () => void;
+  onRevokeDevice: (deviceId: string) => void;
+}
+
+export function SidebarDrawer({
+  open,
+  onClose,
+  notebookStatus,
+  onOpenNotebooks,
+  background,
+  onBackgroundChange,
+  inkStyle,
+  onInkStyleChange,
+  layerCount,
+  showLayers,
+  onToggleLayers,
+  showHud,
+  onToggleHud,
+  pairingInfo,
+  onOpenPairing,
+  onRevokeDevice,
+}: SidebarDrawerProps) {
+  if (!open) return null;
+
+  const trusted = pairingInfo?.trustedDevices ?? [];
+
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <aside className="sidebar-drawer" onClick={(e) => e.stopPropagation()} aria-label="Menu">
+        <div className="drawer-header">
+          <div>
+            <strong>SmartNotebook</strong>
+            <span className="drawer-sub">Phase 2.5</span>
+          </div>
+          <button type="button" className="hud-icon-btn" onClick={onClose} aria-label="Close menu">
+            <X size={18} />
+          </button>
+        </div>
+
+        {/* Notebooks */}
+        <section className="drawer-section">
+          <div className="drawer-label">
+            <BookOpen size={13} /> Notebook
+          </div>
+          <button
+            type="button"
+            className="drawer-action-btn"
+            onClick={() => {
+              onClose();
+              onOpenNotebooks();
+            }}
+          >
+            <span className="drawer-nb-name">
+              {notebookStatus?.activeNotebook.title ?? 'Loading…'}
+            </span>
+            <span className="drawer-pill-tag">Manage</span>
+          </button>
+        </section>
+
+        {/* Paper & Ink */}
+        <section className="drawer-section">
+          <div className="drawer-label">
+            <Grid3X3 size={13} /> Paper Background
+          </div>
+          <div className="drawer-seg">
+            {(['plain', 'ruled', 'graph'] as CanvasBackground[]).map((bg) => (
+              <button
+                key={bg}
+                type="button"
+                className={background === bg ? 'active' : ''}
+                onClick={() => onBackgroundChange(bg)}
+              >
+                {bg[0].toUpperCase() + bg.slice(1)}
+              </button>
+            ))}
+          </div>
+
+          <div className="drawer-label" style={{ marginTop: 10 }}>
+            Ink Accuracy
+          </div>
+          <div className="drawer-seg">
+            {(['crisp', 'smooth'] as InkStyle[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={inkStyle === mode ? 'active' : ''}
+                onClick={() => onInkStyleChange(mode)}
+              >
+                {mode === 'crisp' ? 'Crisp' : 'Smooth'}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* Workspace Panels */}
+        <section className="drawer-section">
+          <div className="drawer-label">Panels</div>
+          <div className="drawer-toggle-list">
+            <button
+              type="button"
+              className={`drawer-action-btn ${showLayers ? 'active' : ''}`}
+              onClick={() => {
+                onToggleLayers();
+                onClose();
+              }}
+            >
+              <span className="drawer-row-icon">
+                <Layers size={14} /> Layers ({layerCount})
+              </span>
+              <span className="drawer-pill-tag">{showLayers ? 'Shown' : 'Hidden'}</span>
+            </button>
+            <button
+              type="button"
+              className={`drawer-action-btn ${showHud ? 'active' : ''}`}
+              onClick={() => {
+                onToggleHud();
+                onClose();
+              }}
+            >
+              <span className="drawer-row-icon">
+                <Activity size={14} /> Latency HUD
+              </span>
+              <span className="drawer-pill-tag">{showHud ? 'Shown' : 'Hidden'}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Pairing & Trusted Devices */}
+        <section className="drawer-section">
+          <div className="drawer-label">
+            <ShieldCheck size={13} /> Pairing & Trusted Devices
+          </div>
+          <button
+            type="button"
+            className="pill-btn primary"
+            style={{ width: '100%', justifyContent: 'center', marginBottom: 10 }}
+            onClick={() => {
+              onClose();
+              onOpenPairing();
+            }}
+          >
+            <QrCode size={15} /> Pair New Phone (QR)
+          </button>
+
+          {trusted.length === 0 ? (
+            <p className="muted-sm">No remembered devices yet. Approve a phone with “Remember”.</p>
+          ) : (
+            <ul className="trusted-list">
+              {trusted.map((dev) => (
+                <li key={dev.deviceId} className="trusted-item">
+                  <div className="trusted-info">
+                    <span className={`dot-status ${dev.online ? 'online' : ''}`} />
+                    <div>
+                      <div className="trusted-name">
+                        <Smartphone size={12} /> {dev.deviceLabel}
+                      </div>
+                      <div className="trusted-meta">
+                        {dev.online ? 'Connected now' : 'Offline · trusted'}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="revoke-btn"
+                    title="Revoke / Forget device"
+                    onClick={() => onRevokeDevice(dev.deviceId)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </aside>
+    </div>
+  );
+}

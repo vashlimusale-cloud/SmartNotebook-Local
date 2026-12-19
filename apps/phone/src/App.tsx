@@ -4,16 +4,15 @@ import {
   CircleSlash,
   Copy,
   Eraser,
-  Grid3X3,
   Hand,
   Highlighter,
   Lasso,
   Maximize,
+  Menu,
   MousePointer2,
   Pen,
   Pencil,
   Redo2,
-  RotateCcw,
   ShieldCheck,
   Trash2,
   Type,
@@ -31,6 +30,7 @@ import {
   packPoints,
   parseServerMessage,
   PROTOCOL_VERSION,
+  screenToWorld,
   unpackPoints,
   type ActiveTool,
   type AffineTransform,
@@ -45,27 +45,50 @@ import {
   type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { PhoneDrawer } from './components/PhoneDrawer';
 import { WritingPad, type PadActiveInkHandle } from './components/WritingPad';
 
 const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
 const SESSION_KEY = 'smartnotebook.phone.sessionToken';
 const DEVICE_ID_KEY = 'smartnotebook.phone.deviceId';
+const DEVICE_LABEL_KEY = 'smartnotebook.phone.deviceLabel';
 const OUTBOX_KEY = 'smartnotebook.phone.outbox.v1';
 
 type ConnState = 'connecting' | 'pending' | 'connected' | 'disconnected' | 'error';
 
-function detectDeviceLabel(): string {
+function detectOrLoadDeviceLabel(): string {
+  try {
+    const saved = localStorage.getItem(DEVICE_LABEL_KEY);
+    if (saved && saved.trim()) return saved.trim().slice(0, 32);
+  } catch {
+    // ignore
+  }
   const ua = navigator.userAgent;
+  let label = 'Mobile Writing Pad';
   if (/android/i.test(ua)) {
     const match = ua.match(/Android\s[\d.]+;\s*([^;)]+)/i);
-    if (match?.[1]) return match[1].trim().slice(0, 32);
-    return 'Android Phone';
+    label = match?.[1] ? match[1].trim().slice(0, 32) : 'Android Phone';
   }
-  return 'Mobile Writing Pad';
+  try {
+    localStorage.setItem(DEVICE_LABEL_KEY, label);
+  } catch {
+    // ignore
+  }
+  return label;
 }
 
+/**
+ * Resolves a stable deviceId from either URL (?device=...) or localStorage so toggling
+ * Android Chrome to "Desktop site" never loses device identity or forces a re-pair.
+ */
 function getOrCreateDeviceId(): string {
   try {
+    const params = new URLSearchParams(window.location.search);
+    const urlDevice = params.get('device');
+    if (urlDevice && urlDevice.length >= 4) {
+      localStorage.setItem(DEVICE_ID_KEY, urlDevice);
+      return urlDevice;
+    }
     const existing = localStorage.getItem(DEVICE_ID_KEY);
     if (existing && existing.length >= 4) return existing;
     const created = `phone-${createOperationId()}`;
@@ -98,6 +121,7 @@ function loadOutboxFromStorage(): Map<string, ClientMessage> {
 export function App() {
   const docRef = useRef(new NotebookDocument());
   const activeInkRef = useRef<PadActiveInkHandle>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const seqRef = useRef(0);
   const clockOffsetRef = useRef(0);
@@ -107,6 +131,7 @@ export function App() {
   const pairingTokenRef = useRef<string | undefined>(undefined);
   const sessionTokenRef = useRef<string | undefined>(undefined);
   const deviceIdRef = useRef<string>(getOrCreateDeviceId());
+  const deviceLabelRef = useRef<string>(detectOrLoadDeviceLabel());
   const viewportEmitTimerRef = useRef<number | null>(null);
   const pendingRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(
     null,
@@ -135,8 +160,11 @@ export function App() {
   const [size, setSize] = useState<number>(4.5);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [doubleTapPanEnabled, setDoubleTapPanEnabled] = useState(false);
+  const [fullBoardView, setFullBoardView] = useState(false);
+  const [showDrawer, setShowDrawer] = useState(false);
   const [fullscreenChromeHidden, setFullscreenChromeHidden] = useState(false);
   const [textModal, setTextModal] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const syncCommittedFromDoc = useCallback(() => {
     const snap = docRef.current.getSnapshot();
@@ -248,7 +276,7 @@ export function App() {
             protocolVersion: PROTOCOL_VERSION,
             role: 'phone',
             deviceId: deviceIdRef.current,
-            deviceLabel: detectDeviceLabel(),
+            deviceLabel: deviceLabelRef.current,
             pairingToken: pairingTokenRef.current,
             sessionToken: pairingTokenRef.current ? undefined : sessionTokenRef.current,
             clientTimeMs: Date.now(),
@@ -280,9 +308,12 @@ export function App() {
             } catch {
               // ignore
             }
-            if (window.location.search.includes('token=')) {
-              window.history.replaceState({}, '', window.location.pathname);
-            }
+            // Persist ?device=<deviceId> in URL (strip one-time ?token=) so toggling Chrome "Desktop site"
+            // reloads cleanly and auto-reconnects without requiring another QR scan!
+            const nextParams = new URLSearchParams();
+            nextParams.set('device', deviceIdRef.current);
+            window.history.replaceState({}, '', `${window.location.pathname}?${nextParams.toString()}`);
+
             let maxOutboxSeq = -1;
             const orderedOutbox = Array.from(outboxRef.current.values()).sort((a, b) => {
               const sa = 'sequence' in a ? a.sequence : 0;
@@ -454,18 +485,101 @@ export function App() {
     };
   }, [syncCommittedFromDoc, scheduleAckBadgeUpdate, persistOutboxSoon]);
 
+  // Throttle viewport:update more aggressively when Chrome "Desktop site" enlarges the viewport
   const handleVisibleRectChange = useCallback(
     (rect: { x: number; y: number; width: number; height: number }) => {
       pendingRectRef.current = rect;
       if (viewportEmitTimerRef.current !== null) return;
+      const delay = window.innerWidth > 900 && !fullBoardView ? 140 : 60;
       viewportEmitTimerRef.current = window.setTimeout(() => {
         viewportEmitTimerRef.current = null;
         const r = pendingRectRef.current;
         if (!r || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
         wsRef.current.send(JSON.stringify({ type: 'viewport:update', frame: r }));
-      }, 60);
+      }, delay);
     },
-    [],
+    [fullBoardView],
+  );
+
+  // Authenticated Phone Image Import -> /api/assets/upload -> image:add on active layer
+  const handleImportImageFile = useCallback(
+    async (file: File) => {
+      const mime = file.type as 'image/png' | 'image/jpeg' | 'image/webp';
+      if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp') {
+        setUploadNotice('Only PNG, JPG, and WebP images are supported.');
+        window.setTimeout(() => setUploadNotice(null), 2500);
+        return;
+      }
+      if (!sessionTokenRef.current) {
+        setUploadNotice('Connect to laptop before importing images.');
+        window.setTimeout(() => setUploadNotice(null), 2500);
+        return;
+      }
+
+      setUploadNotice('Uploading image…');
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+
+        const dims = await new Promise<{ width: number; height: number }>((resolve) => {
+          const img = new window.Image();
+          img.onload = () =>
+            resolve({ width: img.naturalWidth || 400, height: img.naturalHeight || 300 });
+          img.onerror = () => resolve({ width: 400, height: 300 });
+          img.src = dataUrl;
+        });
+
+        const res = await fetch('/api/assets/upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Token': sessionTokenRef.current,
+          },
+          body: JSON.stringify({ dataUrl, mimeType: mime }),
+        });
+        if (!res.ok) throw new Error(`Upload failed (${res.status})`);
+        const uploaded = (await res.json()) as {
+          assetId: string;
+          notebookId: string;
+          mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+        };
+
+        const maxW = 420;
+        const scale = dims.width > maxW ? maxW / dims.width : 1;
+        const w = Math.round(dims.width * scale);
+        const h = Math.round(dims.height * scale);
+        const center = screenToWorld(window.innerWidth / 2, window.innerHeight / 2, viewport);
+
+        const imageObj: ImageObject = {
+          id: createOperationId(),
+          kind: 'image',
+          assetId: uploaded.assetId,
+          notebookId: uploaded.notebookId,
+          mimeType: uploaded.mimeType,
+          x: Math.round(center.x - w / 2),
+          y: Math.round(center.y - h / 2),
+          width: w,
+          height: h,
+          rotation: 0,
+          layerId: activeLayerId,
+          createdAtMs: Date.now(),
+        };
+
+        queueAndSend({ type: 'image:add', ...makeEnvelope(), image: imageObj });
+        setActiveTool('lasso');
+        setSelectedIds([imageObj.id]);
+        setUploadNotice('Image added!');
+        window.setTimeout(() => setUploadNotice(null), 1600);
+      } catch (err) {
+        setUploadNotice(err instanceof Error ? err.message : 'Image upload failed');
+        window.setTimeout(() => setUploadNotice(null), 2600);
+      }
+    },
+    [activeLayerId, viewport, queueAndSend, makeEnvelope],
   );
 
   const handleStrokeStart = useCallback(
@@ -604,14 +718,6 @@ export function App() {
     setTextModal(null);
   };
 
-  const cycleBackground = () => {
-    const order: CanvasBackground[] = ['graph', 'ruled', 'plain'];
-    const next = order[(order.indexOf(background) + 1) % order.length];
-    docRef.current.setBackground(next);
-    syncCommittedFromDoc();
-    queueAndSend({ type: 'canvas:background', ...makeEnvelope(), background: next });
-  };
-
   const toggleFullscreen = async () => {
     const next = !fullscreenChromeHidden;
     setFullscreenChromeHidden(next);
@@ -622,15 +728,35 @@ export function App() {
         await document.exitFullscreen();
       }
     } catch {
-      // Plain HTTP Android Chrome still hides all app chrome seamlessly
+      // ignore
     }
   };
 
   return (
     <div className="phone-shell">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleImportImageFile(file);
+          e.target.value = '';
+        }}
+      />
+
       {!fullscreenChromeHidden && (
         <header className="pad-topbar">
           <div className="pad-status">
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => setShowDrawer(true)}
+              aria-label="Open menu"
+            >
+              <Menu size={16} />
+            </button>
             <span className={`pad-badge ${connState}`}>
               {connState === 'connected' ? (
                 <Wifi size={12} />
@@ -650,35 +776,18 @@ export function App() {
                     : 'Offline'}
             </span>
             {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} q</span>}
+            {uploadNotice && <span className="pad-upload-chip">{uploadNotice}</span>}
           </div>
 
           <div className="pad-top-actions">
             <button
               type="button"
-              className={`mini-btn ${doubleTapPanEnabled ? 'active' : ''}`}
-              onClick={() => setDoubleTapPanEnabled((v) => !v)}
-              title="Optional: double-tap toggles Pen <-> Pan"
+              className={`mini-btn ${activeTool === 'pointer' ? 'active' : ''}`}
+              onClick={() => setActiveTool((t) => (t === 'pointer' ? 'pen' : 'pointer'))}
+              title="Toggle Pointer / Aim Cursor"
             >
-              <span>2×Pan</span>
-            </button>
-            <button
-              type="button"
-              className={`mini-btn ${inkStyle === 'crisp' ? 'active' : ''}`}
-              onClick={() => setInkStyle((p) => (p === 'crisp' ? 'smooth' : 'crisp'))}
-            >
-              <span>{inkStyle === 'crisp' ? 'Crisp' : 'Smooth'}</span>
-            </button>
-            <button type="button" className="mini-btn" onClick={cycleBackground}>
-              <Grid3X3 size={13} />
-              <span>{background[0].toUpperCase() + background.slice(1)}</span>
-            </button>
-            <button
-              type="button"
-              className="mini-btn"
-              onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
-            >
-              <RotateCcw size={12} />
-              <span>{Math.round(viewport.zoom * 100)}%</span>
+              <MousePointer2 size={14} />
+              <span>Aim</span>
             </button>
             <button
               type="button"
@@ -711,6 +820,7 @@ export function App() {
           selectedIds={selectedIds}
           onSelectionChange={setSelectedIds}
           doubleTapPanEnabled={doubleTapPanEnabled}
+          fullBoardView={fullBoardView}
           onDoubleTapToggleTool={() =>
             setActiveTool((prev) => (prev === 'pan' ? 'pen' : 'pan'))
           }
@@ -778,7 +888,38 @@ export function App() {
         )}
       </main>
 
-      {/* Unobtrusive Fullscreen Handle Pill */}
+      <PhoneDrawer
+        open={showDrawer}
+        onClose={() => setShowDrawer(false)}
+        onImportImage={() => fileInputRef.current?.click()}
+        layers={layers}
+        activeLayerId={activeLayerId}
+        onSelectActiveLayer={(layerId) => {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'layer:set-active', layerId }));
+          }
+        }}
+        onCreateLayer={(name) => queueAndSend({ type: 'layer:create', ...makeEnvelope(), name })}
+        onUpdateLayer={(layerId, patch) =>
+          queueAndSend({ type: 'layer:update', ...makeEnvelope(), layerId, ...patch })
+        }
+        background={background}
+        onBackgroundChange={(bg) => {
+          docRef.current.setBackground(bg);
+          syncCommittedFromDoc();
+          queueAndSend({ type: 'canvas:background', ...makeEnvelope(), background: bg });
+        }}
+        inkStyle={inkStyle}
+        onInkStyleChange={setInkStyle}
+        doubleTapPanEnabled={doubleTapPanEnabled}
+        onToggleDoubleTapPan={() => setDoubleTapPanEnabled((v) => !v)}
+        fullBoardView={fullBoardView}
+        onToggleFullBoardView={() => setFullBoardView((v) => !v)}
+        zoomPercent={Math.round(viewport.zoom * 100)}
+        onResetZoom={() => setViewport({ x: 0, y: 0, zoom: 1 })}
+      />
+
       {fullscreenChromeHidden ? (
         <button
           type="button"

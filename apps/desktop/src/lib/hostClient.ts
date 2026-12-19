@@ -169,6 +169,10 @@ export class DesktopHostClient {
     this.sendRaw({ type: 'pairing:decision', requestId, approved, remember });
   }
 
+  revokeDevice(deviceId: string): void {
+    this.sendRaw({ type: 'pairing:revoke', deviceId });
+  }
+
   createNotebook(title: string): void {
     this.sendRaw({ type: 'notebook:create', title });
   }

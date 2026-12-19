@@ -376,6 +376,11 @@ export const PairingDecisionSchema = z.object({
   remember: z.boolean(),
 });
 
+export const PairingRevokeSchema = z.object({
+  type: z.literal('pairing:revoke'),
+  deviceId: z.string().min(1),
+});
+
 export const NotebookCreateSchema = z.object({
   type: z.literal('notebook:create'),
   title: z.string().trim().min(1).max(120),
@@ -418,6 +423,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   PongSchema,
   PairingRegenerateSchema,
   PairingDecisionSchema,
+  PairingRevokeSchema,
   NotebookCreateSchema,
   NotebookOpenSchema,
   NotebookRenameSchema,
@@ -454,12 +460,24 @@ export const PairingInfoSchema = z.object({
   connectedPhones: z.array(
     z.object({
       sessionId: z.string(),
+      deviceId: z.string().optional(),
       deviceLabel: z.string(),
       connectedAtMs: z.number().finite(),
       rttMs: z.number().finite().nullable(),
       remembered: z.boolean().optional(),
     }),
   ),
+  trustedDevices: z
+    .array(
+      z.object({
+        deviceId: z.string(),
+        deviceLabel: z.string(),
+        remembered: z.boolean(),
+        lastSeenAtMs: z.number().finite(),
+        online: z.boolean(),
+      }),
+    )
+    .optional(),
   pendingRequests: z.array(PairingRequestInfoSchema).optional(),
 });
 export type PairingInfo = z.infer<typeof PairingInfoSchema>;

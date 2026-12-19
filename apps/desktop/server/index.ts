@@ -104,11 +104,18 @@ function buildPairingInfo(): PairingInfo {
     .filter((c) => c.role === 'phone')
     .map((c) => ({
       sessionId: c.sessionId,
+      deviceId: c.deviceId,
       deviceLabel: c.deviceLabel,
       connectedAtMs: c.connectedAtMs,
       rttMs: c.lastRttMs,
       remembered: c.remembered,
     }));
+
+  const onlineDeviceIds = new Set(connectedPhones.map((p) => p.deviceId));
+  const trustedDevices = pairing.listTrustedDevices('phone').map((d) => ({
+    ...d,
+    online: onlineDeviceIds.has(d.deviceId),
+  }));
 
   return {
     token: active.token,
@@ -122,6 +129,7 @@ function buildPairingInfo(): PairingInfo {
     port: PORT,
     phoneUrl,
     connectedPhones,
+    trustedDevices,
     pendingRequests: pairing.listPendingApprovals(),
   };
 }
@@ -351,6 +359,25 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
         (pending.ws as WebSocket & { __snClient?: ConnectedClient }).__snClient = attached;
       },
     });
+    broadcastPairingStatus();
+    return;
+  }
+
+  if (msg.type === 'pairing:revoke') {
+    if (client.role !== 'desktop') {
+      sendError(client.ws, 'FORBIDDEN', 'Only the desktop host can revoke trusted devices.');
+      return;
+    }
+    pairing.revokeDevice(msg.deviceId);
+    // Disconnect any active phone session belonging to the revoked device immediately
+    for (const [sid, c] of clients.entries()) {
+      if (c.deviceId === msg.deviceId && c.role === 'phone') {
+        sendError(c.ws, 'UNAUTHORIZED', 'This device was revoked on the Windows laptop.');
+        c.ws.close(4003, 'DEVICE_REVOKED');
+        clients.delete(sid);
+        broadcast({ type: 'cursor:hide', sessionId: sid });
+      }
+    }
     broadcastPairingStatus();
     return;
   }
@@ -968,9 +995,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/assets/upload' && req.method === 'POST') {
-      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+      const tokenHeader = req.headers['x-session-token'];
+      const authHeader = req.headers.authorization;
+      const bearerToken =
+        typeof tokenHeader === 'string'
+          ? tokenHeader
+          : typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+            ? authHeader.slice(7).trim()
+            : undefined;
+      const authorizedPhone = bearerToken
+        ? pairing.validateSessionToken(bearerToken, 'phone')
+        : null;
+      if (!isLoopbackAddress(req.socket.remoteAddress) && !authorizedPhone) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Asset upload is restricted to the desktop host.' }));
+        res.end(
+          JSON.stringify({
+            error: 'Asset upload requires the desktop host or a paired phone session token.',
+          }),
+        );
         return;
       }
       const chunks: Buffer[] = [];

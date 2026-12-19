@@ -1,22 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
-  BookOpen,
   CheckCircle2,
   ChevronUp,
   CircleSlash,
   ClipboardPaste,
   Copy,
   Eraser,
-  Grid3X3,
   Hand,
   Highlighter,
   ImagePlus,
   Lasso,
-  Layers,
   Maximize,
   Maximize2,
-  Minimize,
+  Menu,
   MousePointer2,
   Pen,
   Pencil,
@@ -64,6 +60,7 @@ import { LayersPanel } from './components/LayersPanel';
 import { NotebookMenu } from './components/NotebookMenu';
 import { PairingApprovalToast } from './components/PairingApprovalToast';
 import { PairingModal } from './components/PairingModal';
+import { SidebarDrawer } from './components/SidebarDrawer';
 import { SmartboardCanvas, type ActiveInkHandle } from './components/SmartboardCanvas';
 import { DesktopHostClient, uploadImageAsset, type ConnectionState } from './lib/hostClient';
 import { LatencyMetrics, type LatencySnapshot } from './lib/metrics';
@@ -115,8 +112,10 @@ export function App() {
   const [notebookStatus, setNotebookStatus] = useState<NotebookStatusInfo | null>(null);
   const [showNotebooks, setShowNotebooks] = useState(false);
   const [showLayers, setShowLayers] = useState(false);
+  const [showDrawer, setShowDrawer] = useState(false);
   const [showPairing, setShowPairing] = useState(false);
   const [showHud, setShowHud] = useState(true);
+  const prevConnectedCountRef = useRef(0);
   const [fullscreenChromeHidden, setFullscreenChromeHidden] = useState(false);
   const [hudStats, setHudStats] = useState<LatencySnapshot>(() => metricsRef.current.getSnapshot());
   const [phoneFrames, setPhoneFrames] = useState<Map<string, PhoneFrame>>(new Map());
@@ -195,7 +194,13 @@ export function App() {
             );
             break;
 
-          case 'pairing:status':
+          case 'pairing:status': {
+            const nextCount = msg.pairing.connectedPhones.length;
+            // Auto-close QR pairing modal as soon as a phone pairs & connects!
+            if (nextCount > prevConnectedCountRef.current) {
+              setShowPairing(false);
+            }
+            prevConnectedCountRef.current = nextCount;
             setPairingInfo(msg.pairing);
             setPendingRequests(msg.pairing.pendingRequests ?? []);
             setPhoneFrames((prev) => {
@@ -212,6 +217,7 @@ export function App() {
               return changed ? next : prev;
             });
             break;
+          }
 
           case 'notebook:status':
             setNotebookStatus(msg.notebook);
@@ -790,96 +796,48 @@ export function App() {
 
       {!fullscreenChromeHidden && (
         <>
-          {/* Top Status Bar */}
+          {/* Minimal Top Bar (secondary controls live cleanly inside ☰ Drawer) */}
           <header className="top-bar">
             <div className="top-left">
+              <button
+                type="button"
+                className="icon-pill-btn"
+                onClick={() => setShowDrawer(true)}
+                title="Open menu"
+                aria-label="Open menu"
+              >
+                <Menu size={18} />
+              </button>
+
               <div className="brand-pill">
                 <span className={`conn-dot ${connectionState}`} />
-                <strong>SmartNotebook</strong>
-                <span className="phase-badge">Phase 2</span>
+                <strong>{notebookStatus?.activeNotebook.title ?? 'SmartNotebook'}</strong>
+                <span className={`save-chip ${saveStatus}`}>
+                  {saveStatus === 'recovered' ? (
+                    <>
+                      <ShieldAlert size={11} /> Recovered
+                    </>
+                  ) : saveStatus === 'error' ? (
+                    'Save Err'
+                  ) : saveStatus === 'saving' ? (
+                    'Saving…'
+                  ) : (
+                    <>
+                      <CheckCircle2 size={11} /> Saved
+                    </>
+                  )}
+                </span>
               </div>
-
-              {notebookStatus && (
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => setShowNotebooks(true)}
-                  title="Manage Notebooks"
-                >
-                  <BookOpen size={14} />
-                  <span className="nb-name">{notebookStatus.activeNotebook.title}</span>
-                  <span className={`save-chip ${saveStatus}`}>
-                    {saveStatus === 'recovered' ? (
-                      <>
-                        <ShieldAlert size={11} /> Recovered
-                      </>
-                    ) : saveStatus === 'error' ? (
-                      'Save Err'
-                    ) : saveStatus === 'saving' ? (
-                      'Saving…'
-                    ) : (
-                      <>
-                        <CheckCircle2 size={11} /> Saved
-                      </>
-                    )}
-                  </span>
-                </button>
-              )}
             </div>
 
             <div className="top-actions">
-              <div className="bg-toggle" role="group" aria-label="Ink accuracy preset">
-                {(['crisp', 'smooth'] as InkStyle[]).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className={`bg-btn ${inkStyle === mode ? 'active' : ''}`}
-                    onClick={() => setInkStyle(mode)}
-                  >
-                    {mode === 'crisp' ? 'Crisp' : 'Smooth'}
-                  </button>
-                ))}
-              </div>
-
-              <div className="bg-toggle" role="group" aria-label="Canvas background">
-                <Grid3X3 size={14} className="bg-icon" />
-                {(['plain', 'ruled', 'graph'] as CanvasBackground[]).map((bg) => (
-                  <button
-                    key={bg}
-                    type="button"
-                    className={`bg-btn ${background === bg ? 'active' : ''}`}
-                    onClick={() => handleBackgroundChange(bg)}
-                  >
-                    {bg[0].toUpperCase() + bg.slice(1)}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                className={`pill-btn ${showLayers ? 'active' : ''}`}
-                onClick={() => setShowLayers((v) => !v)}
-                title="Toggle Layers"
-              >
-                <Layers size={15} /> Layers ({layers.length})
-              </button>
-
-              <button
-                type="button"
-                className={`pill-btn ${showHud ? 'active' : ''}`}
-                onClick={() => setShowHud((v) => !v)}
-                title="Toggle Latency HUD (L)"
-              >
-                <Activity size={15} /> HUD
-              </button>
-
               <button
                 type="button"
                 className="pill-btn"
                 onClick={toggleFullscreen}
                 title="True Fullscreen"
               >
-                {fullscreenChromeHidden ? <Minimize size={15} /> : <Maximize size={15} />}
+                <Maximize size={15} />
               </button>
 
               <button
@@ -1124,9 +1082,31 @@ export function App() {
 
       <PairingApprovalToast
         requests={pendingRequests}
-        onDecision={(reqId, approved, remember) =>
-          clientRef.current?.sendPairingDecision(reqId, approved, remember)
-        }
+        onDecision={(reqId, approved, remember) => {
+          clientRef.current?.sendPairingDecision(reqId, approved, remember);
+          if (approved) {
+            setShowPairing(false);
+          }
+        }}
+      />
+
+      <SidebarDrawer
+        open={showDrawer}
+        onClose={() => setShowDrawer(false)}
+        notebookStatus={notebookStatus}
+        onOpenNotebooks={() => setShowNotebooks(true)}
+        background={background}
+        onBackgroundChange={handleBackgroundChange}
+        inkStyle={inkStyle}
+        onInkStyleChange={setInkStyle}
+        layerCount={layers.length}
+        showLayers={showLayers}
+        onToggleLayers={() => setShowLayers((v) => !v)}
+        showHud={showHud}
+        onToggleHud={() => setShowHud((v) => !v)}
+        pairingInfo={pairingInfo}
+        onOpenPairing={() => setShowPairing(true)}
+        onRevokeDevice={(deviceId) => clientRef.current?.revokeDevice(deviceId)}
       />
 
       {showNotebooks && notebookStatus && (
@@ -1143,6 +1123,7 @@ export function App() {
         <PairingModal
           livePairing={pairingInfo}
           onRegenerate={(ip) => clientRef.current?.regeneratePairing(ip)}
+          onRevokeDevice={(deviceId) => clientRef.current?.revokeDevice(deviceId)}
           onClose={() => setShowPairing(false)}
         />
       )}

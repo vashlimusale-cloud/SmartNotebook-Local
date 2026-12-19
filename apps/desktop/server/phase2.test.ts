@@ -8,6 +8,7 @@ import {
   NotebookDocument,
 } from '@smartnotebook/shared-protocol';
 import { NotebookStorage } from './storage.js';
+import { PairingManager } from './pairing.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -121,6 +122,28 @@ describe('Phase 2 persistence: image assets, schema v2 migration, reopen undo/re
       expect(doc2.redo()).toBe(true);
       expect(doc2.getTexts()[0].text).toBe('Diagram label');
       storage2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lists and revokes trusted paired devices from SQLite cleanly', () => {
+    const dir = makeTempDir('sn-revoke-');
+    try {
+      const storage = new NotebookStorage(dir);
+      const pm = new PairingManager(60_000, Date.now(), storage);
+
+      const tok1 = pm.issueSession('phone', 'dev-phone-1', 'Family Moto', true);
+      pm.issueSession('phone', 'dev-phone-2', 'Guest Phone', false);
+
+      expect(pm.listTrustedDevices('phone').map((d) => d.deviceId)).toEqual(['dev-phone-1']);
+      expect(pm.validateSessionToken(tok1, 'phone')?.deviceLabel).toBe('Family Moto');
+
+      expect(pm.revokeDevice('dev-phone-1')).toBe(true);
+      expect(pm.listTrustedDevices('phone')).toHaveLength(0);
+      expect(pm.validateSessionToken(tok1, 'phone')).toBeNull();
+      expect(pm.findRememberedDevice('dev-phone-1', 'phone')).toBeNull();
+      storage.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

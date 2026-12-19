@@ -1,15 +1,21 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, RefreshCw, Smartphone, Wifi, X } from 'lucide-react';
+import { Check, Copy, RefreshCw, Smartphone, Trash2, Wifi, X } from 'lucide-react';
 import type { PairingInfo } from '@smartnotebook/shared-protocol';
 import { fetchPairingQr, type PairingApiResponse } from '../lib/hostClient';
 
 interface PairingModalProps {
   livePairing: PairingInfo | null;
   onRegenerate: (selectedIp?: string) => void;
+  onRevokeDevice: (deviceId: string) => void;
   onClose: () => void;
 }
 
-export function PairingModal({ livePairing, onRegenerate, onClose }: PairingModalProps) {
+export function PairingModal({
+  livePairing,
+  onRegenerate,
+  onRevokeDevice,
+  onClose,
+}: PairingModalProps) {
   const [data, setData] = useState<PairingApiResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -35,6 +41,7 @@ export function PairingModal({ livePairing, onRegenerate, onClose }: PairingModa
 
   const expiresInSec = data ? Math.max(0, Math.round((data.expiresAtMs - nowMs) / 1000)) : 0;
   const connectedPhones = livePairing?.connectedPhones ?? data?.connectedPhones ?? [];
+  const trustedDevices = livePairing?.trustedDevices ?? data?.trustedDevices ?? [];
   const firewallCmd = data
     ? `New-NetFirewallRule -DisplayName "SmartNotebook Local Phase 0 (TCP ${data.port})" -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${data.port} -Profile Private`
     : '';
@@ -115,15 +122,28 @@ export function PairingModal({ livePairing, onRegenerate, onClose }: PairingModa
 
               <div className="connected-box">
                 <span className="field-label">
-                  <Smartphone size={14} /> Connected Phones ({connectedPhones.length})
+                  <Smartphone size={14} /> Connected ({connectedPhones.length}) · Trusted (
+                  {trustedDevices.length})
                 </span>
-                {connectedPhones.length === 0 ? (
+                {trustedDevices.length === 0 && connectedPhones.length === 0 ? (
                   <p className="muted-sm">No phone connected yet. Scan the QR with Android Chrome.</p>
                 ) : (
                   <ul className="device-list">
-                    {connectedPhones.map((p) => (
-                      <li key={p.sessionId}>
-                        <span className="dot-online" /> {p.deviceLabel}
+                    {trustedDevices.map((d) => (
+                      <li key={d.deviceId} className="trusted-item">
+                        <span>
+                          <span className={`dot-status ${d.online ? 'online' : ''}`} />{' '}
+                          {d.deviceLabel}{' '}
+                          <span className="muted-sm">{d.online ? '(online)' : '(trusted)'}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="revoke-btn"
+                          title="Forget / Revoke device"
+                          onClick={() => onRevokeDevice(d.deviceId)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
                       </li>
                     ))}
                   </ul>

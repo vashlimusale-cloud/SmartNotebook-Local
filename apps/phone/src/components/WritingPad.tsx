@@ -207,6 +207,7 @@ export interface WritingPadProps {
   selectedIds: string[];
   onSelectionChange: (ids: string[]) => void;
   doubleTapPanEnabled: boolean;
+  fullBoardView?: boolean;
   onDoubleTapToggleTool: () => void;
   onStrokeStart: (
     tool: DrawingTool,
@@ -248,6 +249,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     selectedIds,
     onSelectionChange,
     doubleTapPanEnabled,
+    fullBoardView = false,
     onDoubleTapToggleTool,
     onStrokeStart,
     onStrokeAppend,
@@ -357,7 +359,10 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
+    // Cap backing-store DPR in lightweight pad mode so Android Chrome "Desktop site" never spikes latency
+    const dpr = fullBoardView
+      ? window.devicePixelRatio || 1
+      : Math.min(window.devicePixelRatio || 1, 1.75);
     const { width, height } = dimsRef.current;
     const vp = viewportRef.current;
 
@@ -475,7 +480,9 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   useEffect(() => {
     const canvas = overlayCanvasRef.current;
     if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = fullBoardView
+      ? window.devicePixelRatio || 1
+      : Math.min(window.devicePixelRatio || 1, 1.75);
     const targetW = Math.max(1, Math.floor(dims.width * dpr));
     const targetH = Math.max(1, Math.floor(dims.height * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -483,7 +490,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       canvas.height = targetH;
     }
     drawOverlayNow();
-  }, [dims, viewport, selectionBBox, activeTool, drawOverlayNow]);
+  }, [dims, viewport, selectionBBox, activeTool, fullBoardView, drawOverlayNow]);
 
   useEffect(() => {
     onVisibleRectChange(getVisibleWorldRect(viewport, dims.width, dims.height));

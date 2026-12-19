@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BookOpen,
+  CheckCircle2,
+  CircleSlash,
   Eraser,
   Grid3X3,
   Hand,
   Highlighter,
   Maximize2,
-  PenTool,
+  MousePointer2,
+  Pen,
+  Pencil,
   QrCode,
   Redo2,
+  ShieldAlert,
   Undo2,
   ZoomIn,
   ZoomOut,
@@ -17,6 +23,7 @@ import {
   chunkPoints,
   clampZoom,
   createOperationId,
+  getToolDefaultOpacity,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
@@ -27,20 +34,23 @@ import {
   type DrawingTool,
   type InkPoint,
   type InkStyle,
+  type NotebookStatusInfo,
   type PairingInfo,
+  type PairingRequestInfo,
   type PhoneFrame,
   type ServerMessage,
   type StrokeRecord,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
 import { LatencyHud } from './components/LatencyHud';
+import { NotebookMenu } from './components/NotebookMenu';
+import { PairingApprovalToast } from './components/PairingApprovalToast';
 import { PairingModal } from './components/PairingModal';
 import { SmartboardCanvas, type ActiveInkHandle } from './components/SmartboardCanvas';
 import { DesktopHostClient, type ConnectionState } from './lib/hostClient';
 import { LatencyMetrics, type LatencySnapshot } from './lib/metrics';
 
 const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
-const WIDTH_PRESETS = [2.5, 4.5, 8, 13];
 
 export function App() {
   const docRef = useRef(new NotebookDocument());
@@ -59,13 +69,14 @@ export function App() {
   const [color, setColor] = useState<string>('#0f172a');
   const [size, setSize] = useState<number>(4.5);
   const [pairingInfo, setPairingInfo] = useState<PairingInfo | null>(null);
+  const [pendingRequests, setPendingRequests] = useState<PairingRequestInfo[]>([]);
+  const [notebookStatus, setNotebookStatus] = useState<NotebookStatusInfo | null>(null);
+  const [showNotebooks, setShowNotebooks] = useState(false);
   const [showPairing, setShowPairing] = useState(false);
   const [showHud, setShowHud] = useState(true);
   const [hudStats, setHudStats] = useState<LatencySnapshot>(() => metricsRef.current.getSnapshot());
   const [phoneFrames, setPhoneFrames] = useState<Map<string, PhoneFrame>>(new Map());
 
-  // Only sync COMMITTED strokes + metadata into React/Konva.
-  // In-progress strokes draw imperatively on the 2D overlay canvas!
   const syncCommittedFromDoc = useCallback(() => {
     const snap = docRef.current.getSnapshot();
     setStrokes(docRef.current.getCommittedStrokes());
@@ -75,13 +86,16 @@ export function App() {
   }, []);
 
   const recordRemoteLatency = useCallback(
-    (msg: {
-      authorSessionId: string;
-      sequence: number;
-      sentAtMs: number;
-      clockOffsetMs?: number;
-      serverSentAtMs: number;
-    }, immediate = false) => {
+    (
+      msg: {
+        authorSessionId: string;
+        sequence: number;
+        sentAtMs: number;
+        clockOffsetMs?: number;
+        serverSentAtMs: number;
+      },
+      immediate = false,
+    ) => {
       const serverSent = msg.serverSentAtMs;
       const phoneOffset = msg.clockOffsetMs ?? 0;
       const desktopOffset = clientRef.current?.getClockOffsetMs() ?? 0;
@@ -95,11 +109,8 @@ export function App() {
           serverToDisplayMs: displayServerTime - serverSent,
         });
       };
-      if (immediate) {
-        measure();
-      } else {
-        requestAnimationFrame(measure);
-      }
+      if (immediate) measure();
+      else requestAnimationFrame(measure);
     },
     [],
   );
@@ -121,13 +132,26 @@ export function App() {
             docRef.current.loadSnapshot(msg.snapshot);
             if (msg.pairing) {
               setPairingInfo(msg.pairing);
+              setPendingRequests(msg.pairing.pendingRequests ?? []);
+            }
+            if (msg.notebook) {
+              setNotebookStatus(msg.notebook);
             }
             activeInkRef.current?.clearAll();
             syncCommittedFromDoc();
             break;
 
+          case 'pairing:request':
+            setPendingRequests((prev) =>
+              prev.some((r) => r.requestId === msg.request.requestId)
+                ? prev
+                : [...prev, msg.request],
+            );
+            break;
+
           case 'pairing:status':
             setPairingInfo(msg.pairing);
+            setPendingRequests(msg.pairing.pendingRequests ?? []);
             setPhoneFrames((prev) => {
               const activeIds = new Set(msg.pairing.connectedPhones.map((p) => p.sessionId));
               let changed = false;
@@ -135,11 +159,24 @@ export function App() {
               for (const k of next.keys()) {
                 if (!activeIds.has(k)) {
                   next.delete(k);
+                  activeInkRef.current?.hideRemoteCursor(k);
                   changed = true;
                 }
               }
               return changed ? next : prev;
             });
+            break;
+
+          case 'notebook:status':
+            setNotebookStatus(msg.notebook);
+            break;
+
+          case 'cursor:move':
+            activeInkRef.current?.setRemoteCursor(msg.cursor);
+            break;
+
+          case 'cursor:hide':
+            activeInkRef.current?.hideRemoteCursor(msg.sessionId);
             break;
 
           case 'stroke:start':
@@ -155,7 +192,6 @@ export function App() {
               authorSessionId: msg.authorSessionId,
               createdAtMs: msg.serverReceivedAtMs,
             });
-            // Draw directly on dedicated 2D overlay — ZERO React/Konva render!
             activeInkRef.current?.startRemoteStroke(msg.strokeId, {
               tool: msg.tool,
               style: msg.style,
@@ -171,7 +207,6 @@ export function App() {
           case 'stroke:append': {
             const pts = msg.pts ? unpackPoints(msg.pts) : (msg.points ?? []);
             docRef.current.appendStroke(msg.strokeId, pts);
-            // Draw directly on dedicated 2D overlay — ZERO React/Konva render!
             activeInkRef.current?.appendRemotePoints(msg.strokeId, pts);
             metricsRef.current.recordRemotePoints(pts.length);
             recordRemoteLatency(msg, true);
@@ -185,7 +220,6 @@ export function App() {
               metricsRef.current.recordRemotePoints(finalPts.length);
             }
             docRef.current.commitStroke(msg.strokeId, finalPts);
-            // Single Konva commit + deferred overlay clear (no flicker!)
             syncCommittedFromDoc();
             activeInkRef.current?.removeStrokeDeferred(msg.strokeId);
             recordRemoteLatency(msg, false);
@@ -197,6 +231,12 @@ export function App() {
             for (const id of msg.strokeIds) {
               activeInkRef.current?.clearStrokeNow(id);
             }
+            syncCommittedFromDoc();
+            recordRemoteLatency(msg, false);
+            break;
+
+          case 'object:erase-area-applied':
+            docRef.current.applyAreaEraseDelta(msg.removedStrokeIds, msg.addedStrokes);
             syncCommittedFromDoc();
             recordRemoteLatency(msg, false);
             break;
@@ -230,7 +270,6 @@ export function App() {
     };
   }, [syncCommittedFromDoc, recordRemoteLatency]);
 
-  // Continuous FPS & HUD refresh loop
   useEffect(() => {
     let rafId = 0;
     const tick = (t: number) => {
@@ -247,25 +286,21 @@ export function App() {
     };
   }, []);
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.key === 'l' || e.key === 'L') {
-        setShowHud((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      if (e.key === 'l' || e.key === 'L') setShowHud((v) => !v);
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
-      } else if (e.key === '1') {
-        setActiveTool('pen');
-      } else if (e.key === '2') {
-        setActiveTool('highlighter');
-      } else if (e.key === '3') {
-        setActiveTool('eraser');
-      } else if (e.key === '4' || e.key === ' ') {
-        setActiveTool('pan');
-      }
+      } else if (e.key === '1') setActiveTool('pen');
+      else if (e.key === '2') setActiveTool('pencil');
+      else if (e.key === '3') setActiveTool('highlighter');
+      else if (e.key === '4') setActiveTool('eraser');
+      else if (e.key === '5') setActiveTool('area-eraser');
+      else if (e.key === '6') setActiveTool('pointer');
+      else if (e.key === '7' || e.key === ' ') setActiveTool('pan');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -280,7 +315,7 @@ export function App() {
       point: InkPoint,
     ): string => {
       const strokeId = createOperationId();
-      const opacity = tool === 'highlighter' ? 0.36 : 1;
+      const opacity = getToolDefaultOpacity(tool);
       docRef.current.startStroke({
         strokeId,
         tool,
@@ -330,7 +365,6 @@ export function App() {
   const handleLocalStrokeCommit = useCallback(
     (strokeId: string, finalPoints: InkPoint[]) => {
       const chunks = chunkPoints(finalPoints, MAX_APPEND_BATCH_SIZE);
-      // Send extra overflow chunks first if a fast batch exceeded protocol cap
       for (let i = 0; i < Math.max(0, chunks.length - 1); i += 1) {
         const env = clientRef.current?.nextOp();
         if (env) {
@@ -374,6 +408,19 @@ export function App() {
     [syncCommittedFromDoc],
   );
 
+  const handleLocalEraseArea = useCallback((cx: number, cy: number, radius: number) => {
+    const env = clientRef.current?.nextOp();
+    if (env) {
+      clientRef.current?.sendRaw({
+        type: 'object:erase-area',
+        ...env,
+        cx,
+        cy,
+        radius,
+      });
+    }
+  }, []);
+
   const handleUndo = () => {
     const env = clientRef.current?.nextOp();
     if (env && clientRef.current?.sendRaw({ type: 'history:undo', ...env })) return;
@@ -413,6 +460,7 @@ export function App() {
   };
 
   const connectedPhoneCount = pairingInfo?.connectedPhones.length ?? 0;
+  const saveStatus = notebookStatus?.saveStatus ?? 'saved';
 
   return (
     <div className="app-shell">
@@ -432,14 +480,44 @@ export function App() {
         onLocalStrokeAppend={handleLocalStrokeAppend}
         onLocalStrokeCommit={handleLocalStrokeCommit}
         onLocalErase={handleLocalErase}
+        onLocalEraseArea={handleLocalEraseArea}
       />
 
       {/* Top Status Bar */}
       <header className="top-bar">
-        <div className="brand-pill">
-          <span className={`conn-dot ${connectionState}`} />
-          <strong>SmartNotebook</strong>
-          <span className="phase-badge">Phase 0.5</span>
+        <div className="top-left">
+          <div className="brand-pill">
+            <span className={`conn-dot ${connectionState}`} />
+            <strong>SmartNotebook</strong>
+            <span className="phase-badge">Phase 1</span>
+          </div>
+
+          {notebookStatus && (
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={() => setShowNotebooks(true)}
+              title="Manage Notebooks"
+            >
+              <BookOpen size={14} />
+              <span className="nb-name">{notebookStatus.activeNotebook.title}</span>
+              <span className={`save-chip ${saveStatus}`}>
+                {saveStatus === 'recovered' ? (
+                  <>
+                    <ShieldAlert size={11} /> Recovered
+                  </>
+                ) : saveStatus === 'error' ? (
+                  'Save Err'
+                ) : saveStatus === 'saving' ? (
+                  'Saving…'
+                ) : (
+                  <>
+                    <CheckCircle2 size={11} /> Saved
+                  </>
+                )}
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="top-actions">
@@ -450,11 +528,6 @@ export function App() {
                 type="button"
                 className={`bg-btn ${inkStyle === mode ? 'active' : ''}`}
                 onClick={() => setInkStyle(mode)}
-                title={
-                  mode === 'crisp'
-                    ? 'Crisp: preserves sharp corners & exact path'
-                    : 'Smooth: gentle curve stabilization'
-                }
               >
                 {mode === 'crisp' ? 'Crisp' : 'Smooth'}
               </button>
@@ -503,31 +576,55 @@ export function App() {
           onClick={() => setActiveTool('pen')}
           title="Pen (1)"
         >
-          <PenTool size={18} />
+          <Pen size={17} />
+        </button>
+        <button
+          type="button"
+          className={`tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
+          onClick={() => setActiveTool('pencil')}
+          title="Pencil (2)"
+        >
+          <Pencil size={17} />
         </button>
         <button
           type="button"
           className={`tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
           onClick={() => setActiveTool('highlighter')}
-          title="Highlighter (2)"
+          title="Highlighter (3)"
         >
-          <Highlighter size={18} />
+          <Highlighter size={17} />
         </button>
         <button
           type="button"
           className={`tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
           onClick={() => setActiveTool('eraser')}
-          title="Stroke Eraser (3)"
+          title="Stroke Eraser (4)"
         >
-          <Eraser size={18} />
+          <Eraser size={17} />
+        </button>
+        <button
+          type="button"
+          className={`tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
+          onClick={() => setActiveTool('area-eraser')}
+          title="Area Eraser — splits strokes (5)"
+        >
+          <CircleSlash size={17} />
+        </button>
+        <button
+          type="button"
+          className={`tool-btn ${activeTool === 'pointer' ? 'active' : ''}`}
+          onClick={() => setActiveTool('pointer')}
+          title="Pointer / Aim (6)"
+        >
+          <MousePointer2 size={17} />
         </button>
         <button
           type="button"
           className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
           onClick={() => setActiveTool('pan')}
-          title="Pan (4 / Space)"
+          title="Pan (7 / Space)"
         >
-          <Hand size={18} />
+          <Hand size={17} />
         </button>
 
         <div className="divider" />
@@ -547,22 +644,18 @@ export function App() {
 
         <div className="divider" />
 
-        <div className="widths">
-          {WIDTH_PRESETS.map((w) => (
-            <button
-              key={w}
-              type="button"
-              className={`width-btn ${size === w ? 'active' : ''}`}
-              onClick={() => setSize(w)}
-              title={`Size ${w}`}
-            >
-              <span
-                className="width-dot"
-                style={{ width: Math.min(18, w + 4), height: Math.min(18, w + 4) }}
-              />
-            </button>
-          ))}
-        </div>
+        <label className="width-slider-wrap" title={`Width ${size.toFixed(1)}px`}>
+          <input
+            type="range"
+            min={1.5}
+            max={24}
+            step={0.5}
+            value={size}
+            onChange={(e) => setSize(Number(e.target.value))}
+            className="width-slider"
+          />
+          <span className="width-val">{size.toFixed(1)}</span>
+        </label>
 
         <div className="divider" />
 
@@ -573,7 +666,7 @@ export function App() {
           disabled={!canUndo}
           title="Undo (Ctrl+Z)"
         >
-          <Undo2 size={18} />
+          <Undo2 size={17} />
         </button>
         <button
           type="button"
@@ -582,7 +675,7 @@ export function App() {
           disabled={!canRedo}
           title="Redo (Ctrl+Shift+Z)"
         >
-          <Redo2 size={18} />
+          <Redo2 size={17} />
         </button>
 
         <div className="divider" />
@@ -614,6 +707,23 @@ export function App() {
             setHudStats(metricsRef.current.getSnapshot());
           }}
           onClose={() => setShowHud(false)}
+        />
+      )}
+
+      <PairingApprovalToast
+        requests={pendingRequests}
+        onDecision={(reqId, approved, remember) =>
+          clientRef.current?.sendPairingDecision(reqId, approved, remember)
+        }
+      />
+
+      {showNotebooks && notebookStatus && (
+        <NotebookMenu
+          status={notebookStatus}
+          onCreate={(title) => clientRef.current?.createNotebook(title)}
+          onOpen={(id) => clientRef.current?.openNotebook(id)}
+          onRename={(id, title) => clientRef.current?.renameNotebook(id, title)}
+          onClose={() => setShowNotebooks(false)}
         />
       )}
 

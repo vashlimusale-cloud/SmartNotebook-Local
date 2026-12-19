@@ -17,6 +17,25 @@ export interface HostClientCallbacks {
 
 const SESSION_KEY = 'smartnotebook.desktop.sessionToken';
 
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function getHostHttpOrigin(): string {
+  if (isTauriRuntime()) {
+    return 'http://127.0.0.1:4321';
+  }
+  return window.location.origin;
+}
+
+export function getHostWsUrl(): string {
+  if (isTauriRuntime()) {
+    return 'ws://127.0.0.1:4321/ws';
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
+}
+
 export class DesktopHostClient {
   private ws: WebSocket | null = null;
   private closedByUser = false;
@@ -40,8 +59,7 @@ export class DesktopHostClient {
     this.closedByUser = false;
     this.callbacks.onConnectionChange('connecting');
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const wsUrl = getHostWsUrl();
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
@@ -50,6 +68,7 @@ export class DesktopHostClient {
         type: 'session:hello',
         protocolVersion: PROTOCOL_VERSION,
         role: 'desktop',
+        deviceId: 'windows-laptop-host',
         deviceLabel: 'Windows Laptop Smartboard',
         sessionToken: this.sessionToken,
         clientTimeMs: Date.now(),
@@ -83,7 +102,6 @@ export class DesktopHostClient {
           const now = Date.now();
           const rttMs = Math.max(0, now - sentAt);
           const sampleOffset = msg.serverTimeMs - (sentAt + now) / 2;
-          // Prefer lower-RTT samples for accurate clock skew estimation
           if (rttMs <= this.bestRttMs * 1.15 || !Number.isFinite(this.bestRttMs)) {
             this.bestRttMs = Math.min(this.bestRttMs, rttMs);
             this.clockOffsetMs = sampleOffset;
@@ -147,6 +165,22 @@ export class DesktopHostClient {
     this.sendRaw({ type: 'pairing:regenerate', selectedIp });
   }
 
+  sendPairingDecision(requestId: string, approved: boolean, remember: boolean): void {
+    this.sendRaw({ type: 'pairing:decision', requestId, approved, remember });
+  }
+
+  createNotebook(title: string): void {
+    this.sendRaw({ type: 'notebook:create', title });
+  }
+
+  openNotebook(notebookId: string): void {
+    this.sendRaw({ type: 'notebook:open', notebookId });
+  }
+
+  renameNotebook(notebookId: string, title: string): void {
+    this.sendRaw({ type: 'notebook:rename', notebookId, title });
+  }
+
   private startPingLoop(): void {
     this.stopPingLoop();
     const sendPing = () => {
@@ -176,7 +210,7 @@ export interface PairingApiResponse extends PairingInfo {
 }
 
 export async function fetchPairingQr(): Promise<PairingApiResponse> {
-  const res = await fetch('/api/pairing', { cache: 'no-store' });
+  const res = await fetch(`${getHostHttpOrigin()}/api/pairing`, { cache: 'no-store' });
   if (!res.ok) {
     throw new Error(`Failed to fetch pairing QR (${res.status})`);
   }

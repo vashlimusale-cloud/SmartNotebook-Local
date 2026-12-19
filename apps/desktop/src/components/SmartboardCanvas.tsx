@@ -12,7 +12,9 @@ import { Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import {
   buildStrokeOutline,
   drawActiveStroke2D,
+  drawRemoteCursor2D,
   extractCoalescedSamples,
+  getToolDefaultOpacity,
   getVisibleWorldRect,
   hitTestStroke,
   isDuplicateSample,
@@ -25,6 +27,7 @@ import {
   type InkPoint,
   type InkStyle,
   type PhoneFrame,
+  type RemoteCursor,
   type StrokeRecord,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
@@ -143,6 +146,8 @@ export interface ActiveInkHandle {
   appendRemotePoints: (strokeId: string, points: readonly InkPoint[]) => void;
   removeStrokeDeferred: (strokeId: string) => void;
   clearStrokeNow: (strokeId: string) => void;
+  setRemoteCursor: (cursor: RemoteCursor) => void;
+  hideRemoteCursor: (sessionId: string) => void;
   clearAll: () => void;
 }
 
@@ -167,6 +172,7 @@ export interface SmartboardCanvasProps {
   onLocalStrokeAppend: (strokeId: string, points: InkPoint[]) => void;
   onLocalStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
   onLocalErase: (strokeIds: string[]) => void;
+  onLocalEraseArea: (cx: number, cy: number, radius: number) => void;
 }
 
 export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProps>(
@@ -186,6 +192,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       onLocalStrokeAppend,
       onLocalStrokeCommit,
       onLocalErase,
+      onLocalEraseArea,
     },
     ref,
   ) {
@@ -200,10 +207,11 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     const onActiveRenderTimeRef = useRef(onActiveRenderTime);
     onActiveRenderTimeRef.current = onActiveRenderTime;
 
-    // Active strokes live strictly outside React state for zero-lag rendering.
+    // Active strokes & live remote cursors render strictly on 2D overlay canvas (0 React renders)
     const activeStrokesRef = useRef<Map<string, { data: ActiveStrokeRenderData; points: InkPoint[] }>>(
       new Map(),
     );
+    const remoteCursorsRef = useRef<Map<string, RemoteCursor>>(new Map());
     const overlayRafRef = useRef<number | null>(null);
 
     const activeStrokeIdRef = useRef<string | null>(null);
@@ -215,6 +223,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     );
     const erasedThisDragRef = useRef<Set<string>>(new Set());
     const isErasingRef = useRef(false);
+    const lastAreaEraseMsRef = useRef(0);
 
     const drawOverlayNow = useCallback(() => {
       overlayRafRef.current = null;
@@ -231,17 +240,22 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      if (activeStrokesRef.current.size > 0) {
+      if (activeStrokesRef.current.size > 0 || remoteCursorsRef.current.size > 0) {
         ctx.save();
         ctx.translate(vp.x, vp.y);
         ctx.scale(vp.zoom, vp.zoom);
         for (const entry of activeStrokesRef.current.values()) {
           drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
         }
+        for (const cursor of remoteCursorsRef.current.values()) {
+          drawRemoteCursor2D(ctx, cursor, vp.zoom);
+        }
         ctx.restore();
       }
       const elapsed = performance.now() - t0;
-      onActiveRenderTimeRef.current?.(elapsed);
+      if (activeStrokesRef.current.size > 0) {
+        onActiveRenderTimeRef.current?.(elapsed);
+      }
     }, []);
 
     const scheduleOverlayDraw = useCallback(() => {
@@ -253,12 +267,10 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       ref,
       () => ({
         startRemoteStroke(strokeId, stroke) {
-          const pts = stroke.points.map((p) => ({ ...p }));
           activeStrokesRef.current.set(strokeId, {
             data: stroke,
-            points: pts,
+            points: stroke.points.map((p) => ({ ...p })),
           });
-          // Draw immediately so remote stroke appears without waiting for an extra frame
           drawOverlayNow();
         },
         appendRemotePoints(strokeId, points) {
@@ -270,7 +282,6 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           drawOverlayNow();
         },
         removeStrokeDeferred(strokeId) {
-          // Wait one animation frame after React/Konva commits the stroke to avoid blank flicker
           requestAnimationFrame(() => {
             if (activeStrokesRef.current.delete(strokeId)) {
               drawOverlayNow();
@@ -282,14 +293,21 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
             drawOverlayNow();
           }
         },
-        clearAll() {
-          if (activeStrokesRef.current.size > 0) {
-            activeStrokesRef.current.clear();
-            drawOverlayNow();
+        setRemoteCursor(cursor) {
+          remoteCursorsRef.current.set(cursor.sessionId, cursor);
+          scheduleOverlayDraw();
+        },
+        hideRemoteCursor(sessionId) {
+          if (remoteCursorsRef.current.delete(sessionId)) {
+            scheduleOverlayDraw();
           }
         },
+        clearAll() {
+          activeStrokesRef.current.clear();
+          drawOverlayNow();
+        },
       }),
-      [drawOverlayNow],
+      [drawOverlayNow, scheduleOverlayDraw],
     );
 
     useEffect(() => {
@@ -307,7 +325,6 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       return () => ro.disconnect();
     }, []);
 
-    // Keep overlay canvas DPR-sized and aligned with viewport pan/zoom
     useEffect(() => {
       const canvas = overlayCanvasRef.current;
       if (!canvas) return;
@@ -338,7 +355,14 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     const eraseAtScreenPoint = useCallback(
       (screenX: number, screenY: number) => {
         const world = screenToWorld(screenX, screenY, viewportRef.current);
-        const radius = 16 / viewportRef.current.zoom;
+        const radius = Math.max(14, size * 2) / viewportRef.current.zoom;
+        if (activeTool === 'area-eraser') {
+          const now = performance.now();
+          if (now - lastAreaEraseMsRef.current < 24) return;
+          lastAreaEraseMsRef.current = now;
+          onLocalEraseArea(world.x, world.y, radius);
+          return;
+        }
         const hits: string[] = [];
         for (const s of strokes) {
           if (erasedThisDragRef.current.has(s.id)) continue;
@@ -351,7 +375,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           onLocalErase(hits);
         }
       },
-      [strokes, onLocalErase],
+      [activeTool, size, strokes, onLocalErase, onLocalEraseArea],
     );
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -366,11 +390,12 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         return;
       }
 
-      if (e.button !== 0) return;
+      if (e.button !== 0 || activeTool === 'pointer') return;
 
-      if (activeTool === 'eraser') {
+      if (activeTool === 'eraser' || activeTool === 'area-eraser') {
         isErasingRef.current = true;
         erasedThisDragRef.current.clear();
+        lastAreaEraseMsRef.current = 0;
         e.currentTarget.setPointerCapture(e.pointerId);
         eraseAtScreenPoint(sx, sy);
         return;
@@ -393,7 +418,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           style: inkStyle,
           color,
           size,
-          opacity: activeTool === 'highlighter' ? 0.36 : 1,
+          opacity: getToolDefaultOpacity(activeTool),
           points: [point],
         },
         points: [point],
@@ -409,12 +434,10 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       const sy = e.clientY - rect.top;
 
       if (panStateRef.current) {
-        const dx = sx - panStateRef.current.startX;
-        const dy = sy - panStateRef.current.startY;
         onViewportChange({
           ...viewport,
-          x: panStateRef.current.vpX + dx,
-          y: panStateRef.current.vpY + dy,
+          x: panStateRef.current.vpX + (sx - panStateRef.current.startX),
+          y: panStateRef.current.vpY + (sy - panStateRef.current.startY),
         });
         return;
       }
@@ -464,7 +487,6 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       }
       const id = activeStrokeIdRef.current;
       if (!id) return;
-      // Capture exact final pointerup position so corners/tails aren't clipped
       const rect = containerRef.current?.getBoundingClientRect();
       if (rect) {
         const sx = e.clientX - rect.left;
@@ -511,7 +533,13 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     };
 
     const cursorStyle =
-      activeTool === 'pan' ? 'grab' : activeTool === 'eraser' ? 'cell' : 'crosshair';
+      activeTool === 'pan'
+        ? 'grab'
+        : activeTool === 'eraser' || activeTool === 'area-eraser'
+          ? 'cell'
+          : activeTool === 'pointer'
+            ? 'default'
+            : 'crosshair';
 
     return (
       <div

@@ -12,7 +12,9 @@ import { Group, Layer, Line, Stage } from 'react-konva';
 import {
   buildStrokeOutline,
   drawActiveStroke2D,
+  drawRemoteCursor2D,
   extractCoalescedSamples,
+  getToolDefaultOpacity,
   getVisibleWorldRect,
   hitTestStroke,
   isDuplicateSample,
@@ -24,6 +26,7 @@ import {
   type DrawingTool,
   type InkPoint,
   type InkStyle,
+  type RemoteCursor,
   type StrokeRecord,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
@@ -156,6 +159,9 @@ export interface WritingPadProps {
   onStrokeAppend: (strokeId: string, points: InkPoint[]) => void;
   onStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
   onErase: (strokeIds: string[]) => void;
+  onEraseArea: (cx: number, cy: number, radius: number) => void;
+  onCursorMove: (x: number, y: number, tool: ActiveTool, color: string, size: number) => void;
+  onCursorHide: () => void;
 }
 
 interface PointerPos {
@@ -178,22 +184,25 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     onStrokeAppend,
     onStrokeCommit,
     onErase,
+    onEraseArea,
+    onCursorMove,
+    onCursorHide,
   },
   ref,
 ) {
   const containerRef = useRef<HTMLDivElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
-  const [dims, setDims] = useState({ width: window.innerWidth, height: window.innerHeight - 64 });
+  const [dims, setDims] = useState({ width: window.innerWidth, height: window.innerHeight - 96 });
 
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const dimsRef = useRef(dims);
   dimsRef.current = dims;
 
-  // All active strokes render on dedicated 2D overlay canvas — zero React/Konva overhead per point
   const activeStrokesRef = useRef<Map<string, { data: ActiveStrokeRenderData; points: InkPoint[] }>>(
     new Map(),
   );
+  const localPointerRef = useRef<RemoteCursor | null>(null);
   const overlayRafRef = useRef<number | null>(null);
 
   const pointersRef = useRef<Map<number, PointerPos>>(new Map());
@@ -213,6 +222,31 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   const panStartRef = useRef<{ sx: number; sy: number; vpX: number; vpY: number } | null>(null);
   const erasedRef = useRef<Set<string>>(new Set());
   const isErasingRef = useRef(false);
+  const isPointingRef = useRef(false);
+  const lastAreaEraseMsRef = useRef(0);
+
+  // Throttled rAF cursor emitter
+  const pendingCursorRef = useRef<{
+    x: number;
+    y: number;
+    tool: ActiveTool;
+    color: string;
+    size: number;
+  } | null>(null);
+  const cursorRafRef = useRef<number | null>(null);
+
+  const emitCursorThrottled = useCallback(
+    (x: number, y: number, tool: ActiveTool, curColor: string, curSize: number) => {
+      pendingCursorRef.current = { x, y, tool, color: curColor, size: curSize };
+      if (cursorRafRef.current !== null) return;
+      cursorRafRef.current = requestAnimationFrame(() => {
+        cursorRafRef.current = null;
+        const c = pendingCursorRef.current;
+        if (c) onCursorMove(c.x, c.y, c.tool, c.color, c.size);
+      });
+    },
+    [onCursorMove],
+  );
 
   const drawOverlayNow = useCallback(() => {
     overlayRafRef.current = null;
@@ -228,12 +262,15 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    if (activeStrokesRef.current.size > 0) {
+    if (activeStrokesRef.current.size > 0 || localPointerRef.current) {
       ctx.save();
       ctx.translate(vp.x, vp.y);
       ctx.scale(vp.zoom, vp.zoom);
       for (const entry of activeStrokesRef.current.values()) {
         drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
+      }
+      if (localPointerRef.current) {
+        drawRemoteCursor2D(ctx, localPointerRef.current, vp.zoom);
       }
       ctx.restore();
     }
@@ -273,10 +310,8 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         }
       },
       clearAll() {
-        if (activeStrokesRef.current.size > 0) {
-          activeStrokesRef.current.clear();
-          drawOverlayNow();
-        }
+        activeStrokesRef.current.clear();
+        drawOverlayNow();
       },
     }),
     [drawOverlayNow],
@@ -333,7 +368,6 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
 
   const scheduleFlush = useCallback(() => {
     const now = performance.now();
-    // Immediate send if >= 8ms elapsed since last flush for crisp low-latency ink
     if (now - lastFlushMsRef.current >= 8) {
       flushBatch();
       return;
@@ -355,12 +389,12 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       const entry = activeStrokesRef.current.get(strokeId);
       const samples = extractCoalescedSamples(nativeEvent);
       let added = false;
+      let latestPt: InkPoint | null = null;
 
       for (const ev of samples) {
         const sx = ev.clientX - rect.left;
         const sy = ev.clientY - rect.top;
         const cur = { x: sx, y: sy, t: ev.timeStamp };
-        // Only suppress exact duplicate (same coords + same timestamp); NEVER drop small moves/corners
         if (isDuplicateSample(lastSampleRef.current, cur)) continue;
         lastSampleRef.current = cur;
 
@@ -373,18 +407,21 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         };
         entry?.points.push(pt);
         batchRef.current.push(pt);
+        latestPt = pt;
         added = true;
       }
 
       if (added) {
         scheduleOverlayDraw();
         scheduleFlush();
+        if (latestPt && entry) {
+          emitCursorThrottled(latestPt.x, latestPt.y, entry.data.tool, entry.data.color, entry.data.size);
+        }
       }
     },
-    [scheduleOverlayDraw, scheduleFlush],
+    [scheduleOverlayDraw, scheduleFlush, emitCursorThrottled],
   );
 
-  // Listen to pointerrawupdate when supported by Android Chrome for earliest hardware sample arrival
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !('onpointerrawupdate' in el)) return;
@@ -408,7 +445,6 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     }
     const id = activeStrokeIdRef.current;
     if (id) {
-      // Commit whatever points were captured before a two-finger pinch started (no silent loss)
       const finalPts = batchRef.current;
       batchRef.current = [];
       activeStrokeIdRef.current = null;
@@ -426,7 +462,27 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   const eraseAt = useCallback(
     (sx: number, sy: number) => {
       const world = screenToWorld(sx, sy, viewportRef.current);
-      const radius = 18 / viewportRef.current.zoom;
+      const radius = Math.max(16, size * 2) / viewportRef.current.zoom;
+      localPointerRef.current = {
+        sessionId: 'local',
+        deviceLabel: 'You',
+        x: world.x,
+        y: world.y,
+        tool: activeTool,
+        color,
+        size: radius,
+      };
+      scheduleOverlayDraw();
+      emitCursorThrottled(world.x, world.y, activeTool, color, radius);
+
+      if (activeTool === 'area-eraser') {
+        const now = performance.now();
+        if (now - lastAreaEraseMsRef.current < 24) return;
+        lastAreaEraseMsRef.current = now;
+        onEraseArea(world.x, world.y, radius);
+        return;
+      }
+
       const hits: string[] = [];
       for (const s of strokes) {
         if (erasedRef.current.has(s.id)) continue;
@@ -437,7 +493,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       }
       if (hits.length > 0) onErase(hits);
     },
-    [strokes, onErase],
+    [activeTool, color, size, strokes, onErase, onEraseArea, scheduleOverlayDraw, emitCursorThrottled],
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -456,7 +512,10 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     if (pointersRef.current.size === 2) {
       cancelActiveStroke();
       isErasingRef.current = false;
+      isPointingRef.current = false;
       panStartRef.current = null;
+      localPointerRef.current = null;
+      onCursorHide();
       const pts = Array.from(pointersRef.current.values());
       pinchRef.current = {
         dist: Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1,
@@ -469,14 +528,32 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
 
     if (pointersRef.current.size > 2) return;
 
+    if (activeTool === 'pointer') {
+      isPointingRef.current = true;
+      const world = screenToWorld(sx, sy, viewport);
+      localPointerRef.current = {
+        sessionId: 'local',
+        deviceLabel: 'You',
+        x: world.x,
+        y: world.y,
+        tool: 'pointer',
+        color,
+        size: 14,
+      };
+      drawOverlayNow();
+      emitCursorThrottled(world.x, world.y, 'pointer', color, 14);
+      return;
+    }
+
     if (activeTool === 'pan') {
       panStartRef.current = { sx, sy, vpX: viewport.x, vpY: viewport.y };
       return;
     }
 
-    if (activeTool === 'eraser') {
+    if (activeTool === 'eraser' || activeTool === 'area-eraser') {
       isErasingRef.current = true;
       erasedRef.current.clear();
+      lastAreaEraseMsRef.current = 0;
       eraseAt(sx, sy);
       return;
     }
@@ -500,12 +577,13 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         style: inkStyle,
         color,
         size,
-        opacity: activeTool === 'highlighter' ? 0.36 : 1,
+        opacity: getToolDefaultOpacity(activeTool),
         points: [point],
       },
       points: [point],
     });
     drawOverlayNow();
+    emitCursorThrottled(world.x, world.y, activeTool, color, size);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -535,6 +613,22 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         y: zoomed.y + (midY - pinchRef.current.midY),
         zoom: zoomed.zoom,
       });
+      return;
+    }
+
+    if (isPointingRef.current) {
+      const world = screenToWorld(sx, sy, viewportRef.current);
+      localPointerRef.current = {
+        sessionId: 'local',
+        deviceLabel: 'You',
+        x: world.x,
+        y: world.y,
+        tool: 'pointer',
+        color,
+        size: 14,
+      };
+      scheduleOverlayDraw();
+      emitCursorThrottled(world.x, world.y, 'pointer', color, 14);
       return;
     }
 
@@ -569,6 +663,13 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       pinchRef.current = null;
     }
 
+    if (isPointingRef.current && pointersRef.current.size === 0) {
+      isPointingRef.current = false;
+      localPointerRef.current = null;
+      drawOverlayNow();
+      onCursorHide();
+    }
+
     if (panStartRef.current && pointersRef.current.size === 0) {
       panStartRef.current = null;
     }
@@ -576,10 +677,12 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     if (isErasingRef.current && pointersRef.current.size === 0) {
       isErasingRef.current = false;
       erasedRef.current.clear();
+      localPointerRef.current = null;
+      drawOverlayNow();
+      onCursorHide();
     }
 
     if (activeStrokeIdRef.current && drawingPointerIdRef.current === e.pointerId) {
-      // Capture final pointerup point so sharp stroke tails/corners aren't clipped
       captureDrawingEvent(e.nativeEvent);
 
       if (flushRafRef.current !== null) {
@@ -597,6 +700,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       lastSampleRef.current = null;
       batchRef.current = [];
       onStrokeCommit(id, finalPts);
+      onCursorHide();
       requestAnimationFrame(() => {
         if (activeStrokesRef.current.delete(id)) {
           drawOverlayNow();

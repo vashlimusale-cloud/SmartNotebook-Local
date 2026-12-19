@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  CircleSlash,
   Eraser,
   Grid3X3,
   Hand,
   Highlighter,
   Maximize,
   Minimize,
-  PenTool,
+  MousePointer2,
+  Pen,
+  Pencil,
   Redo2,
   RotateCcw,
+  ShieldCheck,
   Undo2,
   Wifi,
   WifiOff,
@@ -16,6 +20,7 @@ import {
 import {
   chunkPoints,
   createOperationId,
+  getToolDefaultOpacity,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
@@ -34,10 +39,11 @@ import {
 import { WritingPad, type PadActiveInkHandle } from './components/WritingPad';
 
 const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
-const WIDTH_PRESETS = [2.5, 4.5, 8, 13];
 const SESSION_KEY = 'smartnotebook.phone.sessionToken';
+const DEVICE_ID_KEY = 'smartnotebook.phone.deviceId';
+const OUTBOX_KEY = 'smartnotebook.phone.outbox.v1';
 
-type ConnState = 'connecting' | 'connected' | 'disconnected' | 'error';
+type ConnState = 'connecting' | 'pending' | 'connected' | 'disconnected' | 'error';
 
 function detectDeviceLabel(): string {
   const ua = navigator.userAgent;
@@ -49,6 +55,37 @@ function detectDeviceLabel(): string {
   return 'Mobile Writing Pad';
 }
 
+function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_KEY);
+    if (existing && existing.length >= 4) return existing;
+    const created = `phone-${createOperationId()}`;
+    localStorage.setItem(DEVICE_ID_KEY, created);
+    return created;
+  } catch {
+    return `phone-${createOperationId()}`;
+  }
+}
+
+function loadOutboxFromStorage(): Map<string, ClientMessage> {
+  const map = new Map<string, ClientMessage>();
+  try {
+    const raw = localStorage.getItem(OUTBOX_KEY);
+    if (!raw) return map;
+    const arr = JSON.parse(raw) as ClientMessage[];
+    if (Array.isArray(arr)) {
+      for (const msg of arr) {
+        if (msg && typeof msg === 'object' && 'operationId' in msg) {
+          map.set(msg.operationId, msg);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt outbox
+  }
+  return map;
+}
+
 export function App() {
   const docRef = useRef(new NotebookDocument());
   const activeInkRef = useRef<PadActiveInkHandle>(null);
@@ -57,18 +94,20 @@ export function App() {
   const clockOffsetRef = useRef(0);
   const bestRttRef = useRef(Infinity);
   const pendingPingsRef = useRef<Map<string, number>>(new Map());
-  const outboxRef = useRef<Map<string, ClientMessage>>(new Map());
+  const outboxRef = useRef<Map<string, ClientMessage>>(loadOutboxFromStorage());
   const pairingTokenRef = useRef<string | undefined>(undefined);
   const sessionTokenRef = useRef<string | undefined>(undefined);
+  const deviceIdRef = useRef<string>(getOrCreateDeviceId());
   const viewportEmitTimerRef = useRef<number | null>(null);
   const pendingRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(
     null,
   );
   const ackBadgeTimerRef = useRef<number | null>(null);
+  const outboxPersistTimerRef = useRef<number | null>(null);
 
   const [connState, setConnState] = useState<ConnState>('connecting');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [pendingAcks, setPendingAcks] = useState(0);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [pendingAcks, setPendingAcks] = useState(outboxRef.current.size);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [strokes, setStrokes] = useState<StrokeRecord[]>([]);
   const [background, setBackground] = useState<CanvasBackground>('graph');
@@ -81,14 +120,33 @@ export function App() {
   const [size, setSize] = useState<number>(4.5);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Only sync COMMITTED strokes into React/Konva.
-  // Active in-progress strokes render imperatively on the dedicated 2D overlay canvas!
   const syncCommittedFromDoc = useCallback(() => {
     const snap = docRef.current.getSnapshot();
     setStrokes(docRef.current.getCommittedStrokes());
     setBackground(snap.background);
     setCanUndo(snap.canUndo);
     setCanRedo(snap.canRedo);
+  }, []);
+
+  const persistOutboxSoon = useCallback(() => {
+    if (outboxPersistTimerRef.current !== null) return;
+    outboxPersistTimerRef.current = window.setTimeout(() => {
+      outboxPersistTimerRef.current = null;
+      try {
+        if (outboxRef.current.size === 0) {
+          localStorage.removeItem(OUTBOX_KEY);
+        } else {
+          const ordered = Array.from(outboxRef.current.values()).sort((a, b) => {
+            const sa = 'sequence' in a ? a.sequence : 0;
+            const sb = 'sequence' in b ? b.sequence : 0;
+            return sa - sb;
+          });
+          localStorage.setItem(OUTBOX_KEY, JSON.stringify(ordered));
+        }
+      } catch {
+        // ignore quota errors
+      }
+    }, 100);
   }, []);
 
   const scheduleAckBadgeUpdate = useCallback(() => {
@@ -103,6 +161,7 @@ export function App() {
     (msg: ClientMessage) => {
       if ('operationId' in msg) {
         outboxRef.current.set(msg.operationId, msg);
+        persistOutboxSoon();
         scheduleAckBadgeUpdate();
       }
       const ws = wsRef.current;
@@ -110,7 +169,7 @@ export function App() {
         ws.send(JSON.stringify(msg));
       }
     },
-    [scheduleAckBadgeUpdate],
+    [persistOutboxSoon, scheduleAckBadgeUpdate],
   );
 
   const makeEnvelope = useCallback(() => {
@@ -122,6 +181,21 @@ export function App() {
       sentAtMs: Date.now(),
       clockOffsetMs: clockOffsetRef.current,
     };
+  }, []);
+
+  const handleCursorMove = useCallback(
+    (x: number, y: number, tool: ActiveTool, curColor: string, curSize: number) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'cursor:move', x, y, tool, color: curColor, size: curSize }));
+    },
+    [],
+  );
+
+  const handleCursorHide = useCallback(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'cursor:hide' }));
   }, []);
 
   useEffect(() => {
@@ -152,6 +226,7 @@ export function App() {
           type: 'session:hello',
           protocolVersion: PROTOCOL_VERSION,
           role: 'phone',
+          deviceId: deviceIdRef.current,
           deviceLabel: detectDeviceLabel(),
           pairingToken: pairingTokenRef.current,
           sessionToken: pairingTokenRef.current ? undefined : sessionTokenRef.current,
@@ -171,7 +246,12 @@ export function App() {
         if (!msg) return;
 
         switch (msg.type) {
-          case 'session:welcome':
+          case 'pairing:pending':
+            setStatusMsg(msg.message);
+            setConnState('pending');
+            break;
+
+          case 'session:welcome': {
             sessionTokenRef.current = msg.sessionToken;
             pairingTokenRef.current = undefined;
             try {
@@ -183,7 +263,12 @@ export function App() {
               window.history.replaceState({}, '', window.location.pathname);
             }
             let maxOutboxSeq = -1;
-            for (const queued of outboxRef.current.values()) {
+            const orderedOutbox = Array.from(outboxRef.current.values()).sort((a, b) => {
+              const sa = 'sequence' in a ? a.sequence : 0;
+              const sb = 'sequence' in b ? b.sequence : 0;
+              return sa - sb;
+            });
+            for (const queued of orderedOutbox) {
               if ('sequence' in queued && queued.sequence > maxOutboxSeq) {
                 maxOutboxSeq = queued.sequence;
               }
@@ -192,10 +277,11 @@ export function App() {
             docRef.current.loadSnapshot(msg.snapshot);
             activeInkRef.current?.clearAll();
             syncCommittedFromDoc();
-            setErrorMsg(null);
+            setStatusMsg(null);
             setConnState('connected');
 
-            for (const queued of outboxRef.current.values()) {
+            // Replay unacked operations in strict sequence order after reconnect or browser refresh
+            for (const queued of orderedOutbox) {
               ws.send(JSON.stringify(queued));
             }
 
@@ -209,6 +295,7 @@ export function App() {
             sendPing();
             pingTimer = window.setInterval(sendPing, 2000);
             break;
+          }
 
           case 'pong': {
             const sentAt = pendingPingsRef.current.get(msg.pingId);
@@ -230,6 +317,7 @@ export function App() {
 
           case 'ack':
             outboxRef.current.delete(msg.operationId);
+            persistOutboxSoon();
             scheduleAckBadgeUpdate();
             break;
 
@@ -282,6 +370,11 @@ export function App() {
             syncCommittedFromDoc();
             break;
 
+          case 'object:erase-area-applied':
+            docRef.current.applyAreaEraseDelta(msg.removedStrokeIds, msg.addedStrokes);
+            syncCommittedFromDoc();
+            break;
+
           case 'canvas:background':
             docRef.current.setBackground(msg.background);
             syncCommittedFromDoc();
@@ -297,9 +390,10 @@ export function App() {
             if (
               msg.code === 'TOKEN_INVALID' ||
               msg.code === 'TOKEN_EXPIRED' ||
+              msg.code === 'PAIRING_REJECTED' ||
               msg.code === 'UNAUTHORIZED'
             ) {
-              setErrorMsg(msg.message);
+              setStatusMsg(msg.message);
               setConnState('error');
             }
             break;
@@ -333,9 +427,10 @@ export function App() {
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (viewportEmitTimerRef.current !== null) window.clearTimeout(viewportEmitTimerRef.current);
       if (ackBadgeTimerRef.current !== null) window.clearTimeout(ackBadgeTimerRef.current);
+      if (outboxPersistTimerRef.current !== null) window.clearTimeout(outboxPersistTimerRef.current);
       wsRef.current?.close();
     };
-  }, [syncCommittedFromDoc, scheduleAckBadgeUpdate]);
+  }, [syncCommittedFromDoc, scheduleAckBadgeUpdate, persistOutboxSoon]);
 
   const handleVisibleRectChange = useCallback(
     (rect: { x: number; y: number; width: number; height: number }) => {
@@ -360,7 +455,7 @@ export function App() {
       point: InkPoint,
     ): string => {
       const strokeId = createOperationId();
-      const opacity = tool === 'highlighter' ? 0.36 : 1;
+      const opacity = getToolDefaultOpacity(tool);
       docRef.current.startStroke({
         strokeId,
         tool,
@@ -373,7 +468,6 @@ export function App() {
         authorSessionId: 'local-phone',
         createdAtMs: Date.now(),
       });
-      // Send immediately with zero React re-render
       queueAndSend({
         type: 'stroke:start',
         ...makeEnvelope(),
@@ -442,6 +536,19 @@ export function App() {
     [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
 
+  const handleEraseArea = useCallback(
+    (cx: number, cy: number, radius: number) => {
+      queueAndSend({
+        type: 'object:erase-area',
+        ...makeEnvelope(),
+        cx,
+        cy,
+        radius,
+      });
+    },
+    [queueAndSend, makeEnvelope],
+  );
+
   const handleUndo = () => {
     queueAndSend({ type: 'history:undo', ...makeEnvelope() });
   };
@@ -458,10 +565,6 @@ export function App() {
     queueAndSend({ type: 'canvas:background', ...makeEnvelope(), background: next });
   };
 
-  const toggleInkStyle = () => {
-    setInkStyle((prev) => (prev === 'crisp' ? 'smooth' : 'crisp'));
-  };
-
   const toggleFullscreen = async () => {
     try {
       if (!document.fullscreenElement) {
@@ -472,7 +575,7 @@ export function App() {
         setIsFullscreen(false);
       }
     } catch {
-      // ignore on unsupported browsers
+      // ignore
     }
   };
 
@@ -481,14 +584,22 @@ export function App() {
       <header className="pad-topbar">
         <div className="pad-status">
           <span className={`pad-badge ${connState}`}>
-            {connState === 'connected' ? <Wifi size={13} /> : <WifiOff size={13} />}
+            {connState === 'connected' ? (
+              <Wifi size={13} />
+            ) : connState === 'pending' ? (
+              <ShieldCheck size={13} />
+            ) : (
+              <WifiOff size={13} />
+            )}
             {connState === 'connected'
               ? rttMs !== null
                 ? `${rttMs}ms`
                 : 'Live'
-              : connState === 'connecting'
-                ? 'Pairing…'
-                : 'Offline'}
+              : connState === 'pending'
+                ? 'Approval'
+                : connState === 'connecting'
+                  ? 'Pairing…'
+                  : 'Offline'}
           </span>
           {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} q</span>}
         </div>
@@ -497,12 +608,11 @@ export function App() {
           <button
             type="button"
             className={`mini-btn ${inkStyle === 'crisp' ? 'active' : ''}`}
-            onClick={toggleInkStyle}
-            title="Ink style"
+            onClick={() => setInkStyle((p) => (p === 'crisp' ? 'smooth' : 'crisp'))}
           >
             <span>{inkStyle === 'crisp' ? 'Crisp' : 'Smooth'}</span>
           </button>
-          <button type="button" className="mini-btn" onClick={cycleBackground} title="Background">
+          <button type="button" className="mini-btn" onClick={cycleBackground}>
             <Grid3X3 size={14} />
             <span>{background[0].toUpperCase() + background.slice(1)}</span>
           </button>
@@ -510,12 +620,11 @@ export function App() {
             type="button"
             className="mini-btn"
             onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
-            title="Reset zoom"
           >
             <RotateCcw size={13} />
             <span>{Math.round(viewport.zoom * 100)}%</span>
           </button>
-          <button type="button" className="mini-btn" onClick={toggleFullscreen} title="Fullscreen">
+          <button type="button" className="mini-btn" onClick={toggleFullscreen}>
             {isFullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
           </button>
         </div>
@@ -537,12 +646,23 @@ export function App() {
           onStrokeAppend={handleStrokeAppend}
           onStrokeCommit={handleStrokeCommit}
           onErase={handleErase}
+          onEraseArea={handleEraseArea}
+          onCursorMove={handleCursorMove}
+          onCursorHide={handleCursorHide}
         />
 
-        {connState === 'error' && errorMsg && (
+        {connState === 'pending' && statusMsg && (
+          <div className="pad-overlay-pending">
+            <ShieldCheck size={28} color="#2563eb" />
+            <strong>Waiting for Approval</strong>
+            <p>{statusMsg}</p>
+          </div>
+        )}
+
+        {connState === 'error' && statusMsg && (
           <div className="pad-overlay-error">
             <strong>Pairing Required</strong>
-            <p>{errorMsg}</p>
+            <p>{statusMsg}</p>
             <button type="button" className="retry-btn" onClick={() => window.location.reload()}>
               Retry
             </button>
@@ -550,45 +670,64 @@ export function App() {
         )}
       </main>
 
-      {/* Option B Full Mobile Toolbar */}
+      {/* Phase 1 Option B Full Mobile Toolbar */}
       <footer className="pad-toolbar" aria-label="Writing pad toolbar">
         <div className="pad-tool-row">
           <button
             type="button"
             className={`pad-tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
             onClick={() => setActiveTool('pen')}
+            title="Pen"
           >
-            <PenTool size={18} />
+            <Pen size={17} />
+          </button>
+          <button
+            type="button"
+            className={`pad-tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
+            onClick={() => setActiveTool('pencil')}
+            title="Pencil"
+          >
+            <Pencil size={17} />
           </button>
           <button
             type="button"
             className={`pad-tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
             onClick={() => setActiveTool('highlighter')}
+            title="Highlighter"
           >
-            <Highlighter size={18} />
+            <Highlighter size={17} />
           </button>
           <button
             type="button"
             className={`pad-tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
             onClick={() => setActiveTool('eraser')}
+            title="Stroke Eraser"
           >
-            <Eraser size={18} />
+            <Eraser size={17} />
+          </button>
+          <button
+            type="button"
+            className={`pad-tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
+            onClick={() => setActiveTool('area-eraser')}
+            title="Area Eraser"
+          >
+            <CircleSlash size={17} />
+          </button>
+          <button
+            type="button"
+            className={`pad-tool-btn ${activeTool === 'pointer' ? 'active pointer-active' : ''}`}
+            onClick={() => setActiveTool('pointer')}
+            title="Pointer (Aim)"
+          >
+            <MousePointer2 size={17} />
           </button>
           <button
             type="button"
             className={`pad-tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
             onClick={() => setActiveTool('pan')}
+            title="Pan"
           >
-            <Hand size={18} />
-          </button>
-
-          <div className="pad-sep" />
-
-          <button type="button" className="pad-tool-btn" onClick={handleUndo} disabled={!canUndo}>
-            <Undo2 size={18} />
-          </button>
-          <button type="button" className="pad-tool-btn" onClick={handleRedo} disabled={!canRedo}>
-            <Redo2 size={18} />
+            <Hand size={17} />
           </button>
         </div>
 
@@ -606,23 +745,25 @@ export function App() {
             ))}
           </div>
 
-          <div className="pad-sep" />
+          <label className="pad-slider-wrap">
+            <input
+              type="range"
+              min={1.5}
+              max={24}
+              step={0.5}
+              value={size}
+              onChange={(e) => setSize(Number(e.target.value))}
+              className="pad-slider"
+            />
+            <span className="pad-size-val">{size.toFixed(1)}</span>
+          </label>
 
-          <div className="pad-widths">
-            {WIDTH_PRESETS.map((w) => (
-              <button
-                key={w}
-                type="button"
-                className={`pad-width-btn ${size === w ? 'active' : ''}`}
-                onClick={() => setSize(w)}
-              >
-                <span
-                  className="pad-width-dot"
-                  style={{ width: Math.min(18, w + 4), height: Math.min(18, w + 4) }}
-                />
-              </button>
-            ))}
-          </div>
+          <button type="button" className="pad-hist-btn" onClick={handleUndo} disabled={!canUndo}>
+            <Undo2 size={16} />
+          </button>
+          <button type="button" className="pad-hist-btn" onClick={handleRedo} disabled={!canRedo}>
+            <Redo2 size={16} />
+          </button>
         </div>
       </footer>
     </div>

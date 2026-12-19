@@ -216,3 +216,25 @@ export async function fetchPairingQr(): Promise<PairingApiResponse> {
   }
   return (await res.json()) as PairingApiResponse;
 }
+
+export interface UploadedAssetResponse {
+  assetId: string;
+  notebookId: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  url: string;
+}
+
+export async function uploadImageAsset(
+  dataUrl: string,
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp',
+): Promise<UploadedAssetResponse> {
+  const res = await fetch(`${getHostHttpOrigin()}/api/assets/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dataUrl, mimeType }),
+  });
+  if (!res.ok) {
+    throw new Error(`Image upload failed (${res.status})`);
+  }
+  return (await res.json()) as UploadedAssetResponse;
+}

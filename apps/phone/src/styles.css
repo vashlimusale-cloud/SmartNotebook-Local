@@ -1,5 +1,5 @@
 :root {
-  --bg: #fcfcfd;
+  --bg: #ffffff;
   --bar: #0f172a;
   --border: #e2e8f0;
   --accent: #2563eb;
@@ -158,6 +158,81 @@ body,
 .pad-tool-btn.pointer-active {
   background: #2563eb;
   color: #fff;
+}
+
+.pad-fullscreen-handle {
+  position: fixed;
+  bottom: calc(8px + env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  z-index: 40;
+}
+.pad-handle-bar {
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.85);
+}
+
+.pad-sel-pill {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 700;
+  z-index: 25;
+}
+.pad-sel-pill button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: #334155;
+  color: #fff;
+  border-radius: 999px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.pad-sel-pill button.danger {
+  background: #dc2626;
+}
+
+.pad-text-input {
+  width: 100%;
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 15px;
+}
+
+.pad-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.retry-btn.secondary {
+  background: #e2e8f0;
+  color: #0f172a;
 }
 
 .pad-slider-wrap {

@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ChevronUp,
   CircleSlash,
+  Copy,
   Eraser,
   Grid3X3,
   Hand,
   Highlighter,
+  Lasso,
   Maximize,
-  Minimize,
   MousePointer2,
   Pen,
   Pencil,
   Redo2,
   RotateCcw,
   ShieldCheck,
+  Trash2,
+  Type,
   Undo2,
   Wifi,
   WifiOff,
@@ -20,6 +24,7 @@ import {
 import {
   chunkPoints,
   createOperationId,
+  DEFAULT_LAYER_ID,
   getToolDefaultOpacity,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
@@ -28,12 +33,16 @@ import {
   PROTOCOL_VERSION,
   unpackPoints,
   type ActiveTool,
+  type AffineTransform,
   type CanvasBackground,
   type ClientMessage,
   type DrawingTool,
+  type ImageObject,
   type InkPoint,
   type InkStyle,
+  type LayerRecord,
   type StrokeRecord,
+  type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
 import { WritingPad, type PadActiveInkHandle } from './components/WritingPad';
@@ -110,6 +119,12 @@ export function App() {
   const [pendingAcks, setPendingAcks] = useState(outboxRef.current.size);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [strokes, setStrokes] = useState<StrokeRecord[]>([]);
+  const [texts, setTexts] = useState<TextObject[]>([]);
+  const [images, setImages] = useState<ImageObject[]>([]);
+  const [layers, setLayers] = useState<LayerRecord[]>([
+    { id: DEFAULT_LAYER_ID, name: 'Notes', visible: true, locked: false, order: 0 },
+  ]);
+  const [activeLayerId, setActiveLayerId] = useState<string>(DEFAULT_LAYER_ID);
   const [background, setBackground] = useState<CanvasBackground>('graph');
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -118,11 +133,18 @@ export function App() {
   const [inkStyle, setInkStyle] = useState<InkStyle>('crisp');
   const [color, setColor] = useState<string>('#0f172a');
   const [size, setSize] = useState<number>(4.5);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [doubleTapPanEnabled, setDoubleTapPanEnabled] = useState(false);
+  const [fullscreenChromeHidden, setFullscreenChromeHidden] = useState(false);
+  const [textModal, setTextModal] = useState<{ x: number; y: number; text: string } | null>(null);
 
   const syncCommittedFromDoc = useCallback(() => {
     const snap = docRef.current.getSnapshot();
     setStrokes(docRef.current.getCommittedStrokes());
+    setTexts(docRef.current.getTexts());
+    setImages(docRef.current.getImages());
+    setLayers(docRef.current.getLayers());
+    setActiveLayerId(docRef.current.getActiveLayerId());
     setBackground(snap.background);
     setCanUndo(snap.canUndo);
     setCanRedo(snap.canRedo);
@@ -144,7 +166,7 @@ export function App() {
           localStorage.setItem(OUTBOX_KEY, JSON.stringify(ordered));
         }
       } catch {
-        // ignore quota errors
+        // ignore
       }
     }, 100);
   }, []);
@@ -201,9 +223,7 @@ export function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const urlToken = params.get('token');
-    if (urlToken) {
-      pairingTokenRef.current = urlToken;
-    }
+    if (urlToken) pairingTokenRef.current = urlToken;
     try {
       sessionTokenRef.current = localStorage.getItem(SESSION_KEY) ?? undefined;
     } catch {
@@ -222,17 +242,18 @@ export function App() {
       wsRef.current = ws;
 
       ws.addEventListener('open', () => {
-        const hello: ClientMessage = {
-          type: 'session:hello',
-          protocolVersion: PROTOCOL_VERSION,
-          role: 'phone',
-          deviceId: deviceIdRef.current,
-          deviceLabel: detectDeviceLabel(),
-          pairingToken: pairingTokenRef.current,
-          sessionToken: pairingTokenRef.current ? undefined : sessionTokenRef.current,
-          clientTimeMs: Date.now(),
-        };
-        ws.send(JSON.stringify(hello));
+        ws.send(
+          JSON.stringify({
+            type: 'session:hello',
+            protocolVersion: PROTOCOL_VERSION,
+            role: 'phone',
+            deviceId: deviceIdRef.current,
+            deviceLabel: detectDeviceLabel(),
+            pairingToken: pairingTokenRef.current,
+            sessionToken: pairingTokenRef.current ? undefined : sessionTokenRef.current,
+            clientTimeMs: Date.now(),
+          } satisfies ClientMessage),
+        );
       });
 
       ws.addEventListener('message', (event) => {
@@ -280,7 +301,6 @@ export function App() {
             setStatusMsg(null);
             setConnState('connected');
 
-            // Replay unacked operations in strict sequence order after reconnect or browser refresh
             for (const queued of orderedOutbox) {
               ws.send(JSON.stringify(queued));
             }
@@ -333,6 +353,7 @@ export function App() {
               authorRole: msg.authorRole,
               authorSessionId: msg.authorSessionId,
               createdAtMs: msg.serverReceivedAtMs,
+              layerId: msg.layerId,
             });
             activeInkRef.current?.startRemoteStroke(msg.strokeId, {
               tool: msg.tool,
@@ -364,15 +385,19 @@ export function App() {
 
           case 'object:erase':
             docRef.current.eraseStrokes(msg.strokeIds);
-            for (const id of msg.strokeIds) {
-              activeInkRef.current?.clearStrokeNow(id);
-            }
+            for (const id of msg.strokeIds) activeInkRef.current?.clearStrokeNow(id);
             syncCommittedFromDoc();
             break;
 
           case 'object:erase-area-applied':
             docRef.current.applyAreaEraseDelta(msg.removedStrokeIds, msg.addedStrokes);
             syncCommittedFromDoc();
+            break;
+
+          case 'object:duplicate-applied':
+            docRef.current.loadSnapshot(msg.snapshot);
+            syncCommittedFromDoc();
+            setSelectedIds(msg.newIds);
             break;
 
           case 'canvas:background':
@@ -414,13 +439,10 @@ export function App() {
         reconnectTimer = window.setTimeout(connect, 1500);
       });
 
-      ws.addEventListener('error', () => {
-        ws.close();
-      });
+      ws.addEventListener('error', () => ws.close());
     };
 
     connect();
-
     return () => {
       closedByUnmount = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
@@ -467,6 +489,7 @@ export function App() {
         authorRole: 'phone',
         authorSessionId: 'local-phone',
         createdAtMs: Date.now(),
+        layerId: activeLayerId,
       });
       queueAndSend({
         type: 'stroke:start',
@@ -478,22 +501,18 @@ export function App() {
         size: strokeSize,
         opacity,
         point,
+        layerId: activeLayerId,
       });
       return strokeId;
     },
-    [queueAndSend, makeEnvelope],
+    [activeLayerId, queueAndSend, makeEnvelope],
   );
 
   const handleStrokeAppend = useCallback(
     (strokeId: string, points: InkPoint[]) => {
       docRef.current.appendStroke(strokeId, points);
       for (const chunk of chunkPoints(points, MAX_APPEND_BATCH_SIZE)) {
-        queueAndSend({
-          type: 'stroke:append',
-          ...makeEnvelope(),
-          strokeId,
-          pts: packPoints(chunk),
-        });
+        queueAndSend({ type: 'stroke:append', ...makeEnvelope(), strokeId, pts: packPoints(chunk) });
       }
     },
     [queueAndSend, makeEnvelope],
@@ -527,34 +546,62 @@ export function App() {
     (strokeIds: string[]) => {
       docRef.current.eraseStrokes(strokeIds);
       syncCommittedFromDoc();
-      queueAndSend({
-        type: 'object:erase',
-        ...makeEnvelope(),
-        strokeIds,
-      });
+      queueAndSend({ type: 'object:erase', ...makeEnvelope(), strokeIds });
     },
     [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
 
   const handleEraseArea = useCallback(
     (cx: number, cy: number, radius: number) => {
-      queueAndSend({
-        type: 'object:erase-area',
-        ...makeEnvelope(),
-        cx,
-        cy,
-        radius,
-      });
+      queueAndSend({ type: 'object:erase-area', ...makeEnvelope(), cx, cy, radius });
     },
     [queueAndSend, makeEnvelope],
   );
 
-  const handleUndo = () => {
-    queueAndSend({ type: 'history:undo', ...makeEnvelope() });
+  const handleTransformSelected = useCallback(
+    (ids: string[], transform: AffineTransform) => {
+      queueAndSend({ type: 'object:transform', ...makeEnvelope(), ids, transform });
+    },
+    [queueAndSend, makeEnvelope],
+  );
+
+  const handleDuplicateSelected = () => {
+    if (selectedIds.length === 0) return;
+    queueAndSend({
+      type: 'object:duplicate',
+      ...makeEnvelope(),
+      ids: selectedIds,
+      offsetX: 24,
+      offsetY: 24,
+    });
   };
 
-  const handleRedo = () => {
-    queueAndSend({ type: 'history:redo', ...makeEnvelope() });
+  const handleDeleteSelected = () => {
+    if (selectedIds.length === 0) return;
+    queueAndSend({ type: 'object:delete', ...makeEnvelope(), ids: selectedIds });
+    setSelectedIds([]);
+  };
+
+  const commitTextModal = () => {
+    if (!textModal || !textModal.text.trim()) {
+      setTextModal(null);
+      return;
+    }
+    const textObj: TextObject = {
+      id: createOperationId(),
+      kind: 'text',
+      text: textModal.text.trim(),
+      x: textModal.x,
+      y: textModal.y,
+      width: 240,
+      fontSize: 22,
+      color,
+      rotation: 0,
+      layerId: activeLayerId,
+      createdAtMs: Date.now(),
+    };
+    queueAndSend({ type: 'text:upsert', ...makeEnvelope(), text: textObj });
+    setTextModal(null);
   };
 
   const cycleBackground = () => {
@@ -566,74 +613,93 @@ export function App() {
   };
 
   const toggleFullscreen = async () => {
+    const next = !fullscreenChromeHidden;
+    setFullscreenChromeHidden(next);
     try {
-      if (!document.fullscreenElement) {
+      if (next && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen();
-        setIsFullscreen(true);
-      } else {
+      } else if (!next && document.fullscreenElement) {
         await document.exitFullscreen();
-        setIsFullscreen(false);
       }
     } catch {
-      // ignore
+      // Plain HTTP Android Chrome still hides all app chrome seamlessly
     }
   };
 
   return (
     <div className="phone-shell">
-      <header className="pad-topbar">
-        <div className="pad-status">
-          <span className={`pad-badge ${connState}`}>
-            {connState === 'connected' ? (
-              <Wifi size={13} />
-            ) : connState === 'pending' ? (
-              <ShieldCheck size={13} />
-            ) : (
-              <WifiOff size={13} />
-            )}
-            {connState === 'connected'
-              ? rttMs !== null
-                ? `${rttMs}ms`
-                : 'Live'
-              : connState === 'pending'
-                ? 'Approval'
-                : connState === 'connecting'
-                  ? 'Pairing…'
-                  : 'Offline'}
-          </span>
-          {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} q</span>}
-        </div>
+      {!fullscreenChromeHidden && (
+        <header className="pad-topbar">
+          <div className="pad-status">
+            <span className={`pad-badge ${connState}`}>
+              {connState === 'connected' ? (
+                <Wifi size={12} />
+              ) : connState === 'pending' ? (
+                <ShieldCheck size={12} />
+              ) : (
+                <WifiOff size={12} />
+              )}
+              {connState === 'connected'
+                ? rttMs !== null
+                  ? `${rttMs}ms`
+                  : 'Live'
+                : connState === 'pending'
+                  ? 'Approval'
+                  : connState === 'connecting'
+                    ? 'Pairing…'
+                    : 'Offline'}
+            </span>
+            {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} q</span>}
+          </div>
 
-        <div className="pad-top-actions">
-          <button
-            type="button"
-            className={`mini-btn ${inkStyle === 'crisp' ? 'active' : ''}`}
-            onClick={() => setInkStyle((p) => (p === 'crisp' ? 'smooth' : 'crisp'))}
-          >
-            <span>{inkStyle === 'crisp' ? 'Crisp' : 'Smooth'}</span>
-          </button>
-          <button type="button" className="mini-btn" onClick={cycleBackground}>
-            <Grid3X3 size={14} />
-            <span>{background[0].toUpperCase() + background.slice(1)}</span>
-          </button>
-          <button
-            type="button"
-            className="mini-btn"
-            onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
-          >
-            <RotateCcw size={13} />
-            <span>{Math.round(viewport.zoom * 100)}%</span>
-          </button>
-          <button type="button" className="mini-btn" onClick={toggleFullscreen}>
-            {isFullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
-          </button>
-        </div>
-      </header>
+          <div className="pad-top-actions">
+            <button
+              type="button"
+              className={`mini-btn ${doubleTapPanEnabled ? 'active' : ''}`}
+              onClick={() => setDoubleTapPanEnabled((v) => !v)}
+              title="Optional: double-tap toggles Pen <-> Pan"
+            >
+              <span>2×Pan</span>
+            </button>
+            <button
+              type="button"
+              className={`mini-btn ${inkStyle === 'crisp' ? 'active' : ''}`}
+              onClick={() => setInkStyle((p) => (p === 'crisp' ? 'smooth' : 'crisp'))}
+            >
+              <span>{inkStyle === 'crisp' ? 'Crisp' : 'Smooth'}</span>
+            </button>
+            <button type="button" className="mini-btn" onClick={cycleBackground}>
+              <Grid3X3 size={13} />
+              <span>{background[0].toUpperCase() + background.slice(1)}</span>
+            </button>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
+            >
+              <RotateCcw size={12} />
+              <span>{Math.round(viewport.zoom * 100)}%</span>
+            </button>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={toggleFullscreen}
+              title="True Fullscreen"
+            >
+              <Maximize size={13} />
+            </button>
+          </div>
+        </header>
+      )}
 
       <main className="pad-canvas-wrap">
         <WritingPad
           ref={activeInkRef}
           strokes={strokes}
+          texts={texts}
+          images={images}
+          layers={layers}
+          activeLayerId={activeLayerId}
           background={background}
           viewport={viewport}
           onViewportChange={setViewport}
@@ -642,11 +708,19 @@ export function App() {
           inkStyle={inkStyle}
           color={color}
           size={size}
+          selectedIds={selectedIds}
+          onSelectionChange={setSelectedIds}
+          doubleTapPanEnabled={doubleTapPanEnabled}
+          onDoubleTapToggleTool={() =>
+            setActiveTool((prev) => (prev === 'pan' ? 'pen' : 'pan'))
+          }
           onStrokeStart={handleStrokeStart}
           onStrokeAppend={handleStrokeAppend}
           onStrokeCommit={handleStrokeCommit}
           onErase={handleErase}
           onEraseArea={handleEraseArea}
+          onTransformSelected={handleTransformSelected}
+          onRequestTextAt={(x, y) => setTextModal({ x, y, text: '' })}
           onCursorMove={handleCursorMove}
           onCursorHide={handleCursorHide}
         />
@@ -668,104 +742,175 @@ export function App() {
             </button>
           </div>
         )}
+
+        {textModal && (
+          <div className="pad-overlay-pending">
+            <strong>Add Text Box</strong>
+            <textarea
+              autoFocus
+              rows={3}
+              className="pad-text-input"
+              placeholder="Type note…"
+              value={textModal.text}
+              onChange={(e) => setTextModal({ ...textModal, text: e.target.value })}
+            />
+            <div className="pad-modal-actions">
+              <button type="button" className="retry-btn secondary" onClick={() => setTextModal(null)}>
+                Cancel
+              </button>
+              <button type="button" className="retry-btn" onClick={commitTextModal}>
+                Place
+              </button>
+            </div>
+          </div>
+        )}
+
+        {selectedIds.length > 0 && activeTool === 'lasso' && !fullscreenChromeHidden && (
+          <div className="pad-sel-pill">
+            <span>{selectedIds.length} sel</span>
+            <button type="button" onClick={handleDuplicateSelected}>
+              <Copy size={13} /> Dup
+            </button>
+            <button type="button" className="danger" onClick={handleDeleteSelected}>
+              <Trash2 size={13} /> Del
+            </button>
+          </div>
+        )}
       </main>
 
-      {/* Phase 1 Option B Full Mobile Toolbar */}
-      <footer className="pad-toolbar" aria-label="Writing pad toolbar">
-        <div className="pad-tool-row">
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
-            onClick={() => setActiveTool('pen')}
-            title="Pen"
-          >
-            <Pen size={17} />
-          </button>
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
-            onClick={() => setActiveTool('pencil')}
-            title="Pencil"
-          >
-            <Pencil size={17} />
-          </button>
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
-            onClick={() => setActiveTool('highlighter')}
-            title="Highlighter"
-          >
-            <Highlighter size={17} />
-          </button>
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
-            onClick={() => setActiveTool('eraser')}
-            title="Stroke Eraser"
-          >
-            <Eraser size={17} />
-          </button>
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
-            onClick={() => setActiveTool('area-eraser')}
-            title="Area Eraser"
-          >
-            <CircleSlash size={17} />
-          </button>
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'pointer' ? 'active pointer-active' : ''}`}
-            onClick={() => setActiveTool('pointer')}
-            title="Pointer (Aim)"
-          >
-            <MousePointer2 size={17} />
-          </button>
-          <button
-            type="button"
-            className={`pad-tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
-            onClick={() => setActiveTool('pan')}
-            title="Pan"
-          >
-            <Hand size={17} />
-          </button>
-        </div>
-
-        <div className="pad-tool-row secondary">
-          <div className="pad-swatches">
-            {PALETTE.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                className={`pad-swatch ${color === hex ? 'active' : ''}`}
-                style={{ backgroundColor: hex }}
-                onClick={() => setColor(hex)}
-                aria-label={`Color ${hex}`}
-              />
-            ))}
+      {/* Unobtrusive Fullscreen Handle Pill */}
+      {fullscreenChromeHidden ? (
+        <button
+          type="button"
+          className="pad-fullscreen-handle"
+          onClick={toggleFullscreen}
+          aria-label="Expand toolbar"
+        >
+          <ChevronUp size={14} /> <span className="pad-handle-bar" />
+        </button>
+      ) : (
+        <footer className="pad-toolbar" aria-label="Writing pad toolbar">
+          <div className="pad-tool-row">
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pen')}
+              title="Pen"
+            >
+              <Pen size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pencil')}
+              title="Pencil"
+            >
+              <Pencil size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
+              onClick={() => setActiveTool('highlighter')}
+              title="Highlighter"
+            >
+              <Highlighter size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
+              onClick={() => setActiveTool('eraser')}
+              title="Stroke Eraser"
+            >
+              <Eraser size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
+              onClick={() => setActiveTool('area-eraser')}
+              title="Area Eraser"
+            >
+              <CircleSlash size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'lasso' ? 'active' : ''}`}
+              onClick={() => setActiveTool('lasso')}
+              title="Lasso / Select"
+            >
+              <Lasso size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'text' ? 'active' : ''}`}
+              onClick={() => setActiveTool('text')}
+              title="Text"
+            >
+              <Type size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'pointer' ? 'active pointer-active' : ''}`}
+              onClick={() => setActiveTool('pointer')}
+              title="Pointer"
+            >
+              <MousePointer2 size={16} />
+            </button>
+            <button
+              type="button"
+              className={`pad-tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pan')}
+              title="Pan"
+            >
+              <Hand size={16} />
+            </button>
           </div>
 
-          <label className="pad-slider-wrap">
-            <input
-              type="range"
-              min={1.5}
-              max={24}
-              step={0.5}
-              value={size}
-              onChange={(e) => setSize(Number(e.target.value))}
-              className="pad-slider"
-            />
-            <span className="pad-size-val">{size.toFixed(1)}</span>
-          </label>
+          <div className="pad-tool-row secondary">
+            <div className="pad-swatches">
+              {PALETTE.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  className={`pad-swatch ${color === hex ? 'active' : ''}`}
+                  style={{ backgroundColor: hex }}
+                  onClick={() => setColor(hex)}
+                  aria-label={`Color ${hex}`}
+                />
+              ))}
+            </div>
 
-          <button type="button" className="pad-hist-btn" onClick={handleUndo} disabled={!canUndo}>
-            <Undo2 size={16} />
-          </button>
-          <button type="button" className="pad-hist-btn" onClick={handleRedo} disabled={!canRedo}>
-            <Redo2 size={16} />
-          </button>
-        </div>
-      </footer>
+            <label className="pad-slider-wrap">
+              <input
+                type="range"
+                min={1.5}
+                max={24}
+                step={0.5}
+                value={size}
+                onChange={(e) => setSize(Number(e.target.value))}
+                className="pad-slider"
+              />
+              <span className="pad-size-val">{size.toFixed(1)}</span>
+            </label>
+
+            <button
+              type="button"
+              className="pad-hist-btn"
+              onClick={() => queueAndSend({ type: 'history:undo', ...makeEnvelope() })}
+              disabled={!canUndo}
+            >
+              <Undo2 size={16} />
+            </button>
+            <button
+              type="button"
+              className="pad-hist-btn"
+              onClick={() => queueAndSend({ type: 'history:redo', ...makeEnvelope() })}
+              disabled={!canRedo}
+            >
+              <Redo2 size={16} />
+            </button>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

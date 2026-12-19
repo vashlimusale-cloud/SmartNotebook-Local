@@ -3,18 +3,28 @@ import {
   Activity,
   BookOpen,
   CheckCircle2,
+  ChevronUp,
   CircleSlash,
+  ClipboardPaste,
+  Copy,
   Eraser,
   Grid3X3,
   Hand,
   Highlighter,
+  ImagePlus,
+  Lasso,
+  Layers,
+  Maximize,
   Maximize2,
+  Minimize,
   MousePointer2,
   Pen,
   Pencil,
   QrCode,
   Redo2,
   ShieldAlert,
+  Trash2,
+  Type,
   Undo2,
   ZoomIn,
   ZoomOut,
@@ -23,43 +33,72 @@ import {
   chunkPoints,
   clampZoom,
   createOperationId,
+  DEFAULT_LAYER_ID,
   getToolDefaultOpacity,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
+  screenToWorld,
   unpackPoints,
+  worldToScreen,
   zoomAroundScreenPoint,
   type ActiveTool,
+  type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
+  type ImageObject,
   type InkPoint,
   type InkStyle,
+  type LayerRecord,
   type NotebookStatusInfo,
   type PairingInfo,
   type PairingRequestInfo,
   type PhoneFrame,
   type ServerMessage,
   type StrokeRecord,
+  type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
 import { LatencyHud } from './components/LatencyHud';
+import { LayersPanel } from './components/LayersPanel';
 import { NotebookMenu } from './components/NotebookMenu';
 import { PairingApprovalToast } from './components/PairingApprovalToast';
 import { PairingModal } from './components/PairingModal';
 import { SmartboardCanvas, type ActiveInkHandle } from './components/SmartboardCanvas';
-import { DesktopHostClient, type ConnectionState } from './lib/hostClient';
+import { DesktopHostClient, uploadImageAsset, type ConnectionState } from './lib/hostClient';
 import { LatencyMetrics, type LatencySnapshot } from './lib/metrics';
 
 const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
+
+interface TextEditorState {
+  existingId: string | null;
+  worldX: number;
+  worldY: number;
+  screenX: number;
+  screenY: number;
+  text: string;
+  fontSize: number;
+  color: string;
+  width: number;
+  rotation: number;
+  layerId: string;
+}
 
 export function App() {
   const docRef = useRef(new NotebookDocument());
   const clientRef = useRef<DesktopHostClient | null>(null);
   const metricsRef = useRef(new LatencyMetrics());
   const activeInkRef = useRef<ActiveInkHandle>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
   const [strokes, setStrokes] = useState<StrokeRecord[]>([]);
+  const [texts, setTexts] = useState<TextObject[]>([]);
+  const [images, setImages] = useState<ImageObject[]>([]);
+  const [layers, setLayers] = useState<LayerRecord[]>([
+    { id: DEFAULT_LAYER_ID, name: 'Notes', visible: true, locked: false, order: 0 },
+  ]);
+  const [activeLayerId, setActiveLayerId] = useState<string>(DEFAULT_LAYER_ID);
   const [background, setBackground] = useState<CanvasBackground>('graph');
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
@@ -68,18 +107,27 @@ export function App() {
   const [inkStyle, setInkStyle] = useState<InkStyle>('crisp');
   const [color, setColor] = useState<string>('#0f172a');
   const [size, setSize] = useState<number>(4.5);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [clipboardIds, setClipboardIds] = useState<string[]>([]);
+  const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
   const [pairingInfo, setPairingInfo] = useState<PairingInfo | null>(null);
   const [pendingRequests, setPendingRequests] = useState<PairingRequestInfo[]>([]);
   const [notebookStatus, setNotebookStatus] = useState<NotebookStatusInfo | null>(null);
   const [showNotebooks, setShowNotebooks] = useState(false);
+  const [showLayers, setShowLayers] = useState(false);
   const [showPairing, setShowPairing] = useState(false);
   const [showHud, setShowHud] = useState(true);
+  const [fullscreenChromeHidden, setFullscreenChromeHidden] = useState(false);
   const [hudStats, setHudStats] = useState<LatencySnapshot>(() => metricsRef.current.getSnapshot());
   const [phoneFrames, setPhoneFrames] = useState<Map<string, PhoneFrame>>(new Map());
 
   const syncCommittedFromDoc = useCallback(() => {
     const snap = docRef.current.getSnapshot();
     setStrokes(docRef.current.getCommittedStrokes());
+    setTexts(docRef.current.getTexts());
+    setImages(docRef.current.getImages());
+    setLayers(docRef.current.getLayers());
+    setActiveLayerId(docRef.current.getActiveLayerId());
     setBackground(snap.background);
     setCanUndo(snap.canUndo);
     setCanRedo(snap.canRedo);
@@ -134,9 +182,7 @@ export function App() {
               setPairingInfo(msg.pairing);
               setPendingRequests(msg.pairing.pendingRequests ?? []);
             }
-            if (msg.notebook) {
-              setNotebookStatus(msg.notebook);
-            }
+            if (msg.notebook) setNotebookStatus(msg.notebook);
             activeInkRef.current?.clearAll();
             syncCommittedFromDoc();
             break;
@@ -191,6 +237,7 @@ export function App() {
               authorRole: msg.authorRole,
               authorSessionId: msg.authorSessionId,
               createdAtMs: msg.serverReceivedAtMs,
+              layerId: msg.layerId,
             });
             activeInkRef.current?.startRemoteStroke(msg.strokeId, {
               tool: msg.tool,
@@ -228,9 +275,7 @@ export function App() {
 
           case 'object:erase':
             docRef.current.eraseStrokes(msg.strokeIds);
-            for (const id of msg.strokeIds) {
-              activeInkRef.current?.clearStrokeNow(id);
-            }
+            for (const id of msg.strokeIds) activeInkRef.current?.clearStrokeNow(id);
             syncCommittedFromDoc();
             recordRemoteLatency(msg, false);
             break;
@@ -239,6 +284,12 @@ export function App() {
             docRef.current.applyAreaEraseDelta(msg.removedStrokeIds, msg.addedStrokes);
             syncCommittedFromDoc();
             recordRemoteLatency(msg, false);
+            break;
+
+          case 'object:duplicate-applied':
+            docRef.current.loadSnapshot(msg.snapshot);
+            syncCommittedFromDoc();
+            setSelectedIds(msg.newIds);
             break;
 
           case 'canvas:background':
@@ -286,21 +337,140 @@ export function App() {
     };
   }, []);
 
+  // Image upload helper (file picker or clipboard paste)
+  const importImageFile = useCallback(
+    async (file: File) => {
+      const mime = file.type as 'image/png' | 'image/jpeg' | 'image/webp';
+      if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp') return;
+
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+
+      const dims = await new Promise<{ width: number; height: number }>((resolve) => {
+        const img = new window.Image();
+        img.onload = () => resolve({ width: img.naturalWidth || 400, height: img.naturalHeight || 300 });
+        img.onerror = () => resolve({ width: 400, height: 300 });
+        img.src = dataUrl;
+      });
+
+      const uploaded = await uploadImageAsset(dataUrl, mime);
+      const maxW = 520;
+      const scale = dims.width > maxW ? maxW / dims.width : 1;
+      const center = screenToWorld(window.innerWidth / 2, window.innerHeight / 2, viewport);
+      const w = Math.round(dims.width * scale);
+      const h = Math.round(dims.height * scale);
+
+      const imageObj: ImageObject = {
+        id: createOperationId(),
+        kind: 'image',
+        assetId: uploaded.assetId,
+        notebookId: uploaded.notebookId,
+        mimeType: uploaded.mimeType,
+        x: Math.round(center.x - w / 2),
+        y: Math.round(center.y - h / 2),
+        width: w,
+        height: h,
+        rotation: 0,
+        layerId: activeLayerId,
+        createdAtMs: Date.now(),
+      };
+
+      const env = clientRef.current?.nextOp();
+      if (env) {
+        clientRef.current?.sendRaw({ type: 'image:add', ...env, image: imageObj });
+      }
+      setActiveTool('lasso');
+      setSelectedIds([imageObj.id]);
+    },
+    [activeLayerId, viewport],
+  );
+
+  // Global clipboard paste handler for images (Ctrl+V screenshots!)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type === 'image/png' || item.type === 'image/jpeg' || item.type === 'image/webp') {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            importImageFile(file).catch(console.error);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [importImageFile]);
+
+  const handleDuplicate = useCallback(
+    (ids: string[], offset = 28) => {
+      if (ids.length === 0) return;
+      const env = clientRef.current?.nextOp();
+      if (env) {
+        clientRef.current?.sendRaw({
+          type: 'object:duplicate',
+          ...env,
+          ids,
+          offsetX: offset,
+          offsetY: offset,
+        });
+      }
+    },
+    [],
+  );
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    const env = clientRef.current?.nextOp();
+    if (env) {
+      clientRef.current?.sendRaw({
+        type: 'object:delete',
+        ...env,
+        ids: selectedIds,
+      });
+    }
+    setSelectedIds([]);
+  }, [selectedIds]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
       if (e.key === 'l' || e.key === 'L') setShowHud((v) => !v);
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedIds.length > 0) {
+        setClipboardIds([...selectedIds]);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboardIds.length > 0) {
+        e.preventDefault();
+        handleDuplicate(clipboardIds, 32);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedIds.length > 0) {
+        e.preventDefault();
+        handleDuplicate(selectedIds, 24);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
+        e.preventDefault();
+        handleDeleteSelected();
+      } else if (e.key === 'Escape') {
+        setSelectedIds([]);
+        setTextEditor(null);
       } else if (e.key === '1') setActiveTool('pen');
       else if (e.key === '2') setActiveTool('pencil');
       else if (e.key === '3') setActiveTool('highlighter');
       else if (e.key === '4') setActiveTool('eraser');
       else if (e.key === '5') setActiveTool('area-eraser');
-      else if (e.key === '6') setActiveTool('pointer');
-      else if (e.key === '7' || e.key === ' ') setActiveTool('pan');
+      else if (e.key === '6') setActiveTool('lasso');
+      else if (e.key === '7') setActiveTool('text');
+      else if (e.key === '8') setActiveTool('pointer');
+      else if (e.key === '9' || e.key === ' ') setActiveTool('pan');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -327,6 +497,7 @@ export function App() {
         authorRole: 'desktop',
         authorSessionId: 'local-desktop',
         createdAtMs: Date.now(),
+        layerId: activeLayerId,
       });
       const env = clientRef.current?.nextOp();
       if (env) {
@@ -340,11 +511,12 @@ export function App() {
           size: strokeSize,
           opacity,
           point,
+          layerId: activeLayerId,
         });
       }
       return strokeId;
     },
-    [],
+    [activeLayerId],
   );
 
   const handleLocalStrokeAppend = useCallback((strokeId: string, points: InkPoint[]) => {
@@ -398,11 +570,7 @@ export function App() {
       syncCommittedFromDoc();
       const env = clientRef.current?.nextOp();
       if (env) {
-        clientRef.current?.sendRaw({
-          type: 'object:erase',
-          ...env,
-          strokeIds,
-        });
+        clientRef.current?.sendRaw({ type: 'object:erase', ...env, strokeIds });
       }
     },
     [syncCommittedFromDoc],
@@ -411,15 +579,65 @@ export function App() {
   const handleLocalEraseArea = useCallback((cx: number, cy: number, radius: number) => {
     const env = clientRef.current?.nextOp();
     if (env) {
-      clientRef.current?.sendRaw({
-        type: 'object:erase-area',
-        ...env,
-        cx,
-        cy,
-        radius,
-      });
+      clientRef.current?.sendRaw({ type: 'object:erase-area', ...env, cx, cy, radius });
     }
   }, []);
+
+  const handleTransformSelected = useCallback((ids: string[], transform: AffineTransform) => {
+    const env = clientRef.current?.nextOp();
+    if (env) {
+      clientRef.current?.sendRaw({ type: 'object:transform', ...env, ids, transform });
+    }
+  }, []);
+
+  const handleRequestTextEdit = useCallback(
+    (existing: TextObject | null, worldX: number, worldY: number) => {
+      const screen = worldToScreen(
+        existing ? existing.x : worldX,
+        existing ? existing.y : worldY,
+        viewport,
+      );
+      setTextEditor({
+        existingId: existing?.id ?? null,
+        worldX: existing?.x ?? worldX,
+        worldY: existing?.y ?? worldY,
+        screenX: screen.x,
+        screenY: screen.y,
+        text: existing?.text ?? '',
+        fontSize: existing?.fontSize ?? 22,
+        color: existing?.color ?? color,
+        width: existing?.width ?? 260,
+        rotation: existing?.rotation ?? 0,
+        layerId: existing?.layerId ?? activeLayerId,
+      });
+    },
+    [viewport, color, activeLayerId],
+  );
+
+  const commitTextEditor = () => {
+    if (!textEditor) return;
+    const clean = textEditor.text.trim();
+    if (clean) {
+      const obj: TextObject = {
+        id: textEditor.existingId ?? createOperationId(),
+        kind: 'text',
+        text: clean,
+        x: textEditor.worldX,
+        y: textEditor.worldY,
+        width: textEditor.width,
+        fontSize: textEditor.fontSize,
+        color: textEditor.color,
+        rotation: textEditor.rotation,
+        layerId: textEditor.layerId,
+        createdAtMs: Date.now(),
+      };
+      const env = clientRef.current?.nextOp();
+      if (env) {
+        clientRef.current?.sendRaw({ type: 'text:upsert', ...env, text: obj });
+      }
+    }
+    setTextEditor(null);
+  };
 
   const handleUndo = () => {
     const env = clientRef.current?.nextOp();
@@ -440,11 +658,21 @@ export function App() {
     syncCommittedFromDoc();
     const env = clientRef.current?.nextOp();
     if (env) {
-      clientRef.current?.sendRaw({
-        type: 'canvas:background',
-        ...env,
-        background: nextBg,
-      });
+      clientRef.current?.sendRaw({ type: 'canvas:background', ...env, background: nextBg });
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const next = !fullscreenChromeHidden;
+    setFullscreenChromeHidden(next);
+    try {
+      if (next && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else if (!next && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Chrome/Tauri fallback still hides chrome smoothly
     }
   };
 
@@ -464,9 +692,25 @@ export function App() {
 
   return (
     <div className="app-shell">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) importImageFile(file).catch(console.error);
+          e.target.value = '';
+        }}
+      />
+
       <SmartboardCanvas
         ref={activeInkRef}
         strokes={strokes}
+        texts={texts}
+        images={images}
+        layers={layers}
+        activeLayerId={activeLayerId}
         background={background}
         viewport={viewport}
         onViewportChange={setViewport}
@@ -474,6 +718,8 @@ export function App() {
         inkStyle={inkStyle}
         color={color}
         size={size}
+        selectedIds={selectedIds}
+        onSelectionChange={setSelectedIds}
         phoneFrames={Array.from(phoneFrames.values())}
         onActiveRenderTime={handleActiveRenderTime}
         onLocalStrokeStart={handleLocalStrokeStart}
@@ -481,233 +727,399 @@ export function App() {
         onLocalStrokeCommit={handleLocalStrokeCommit}
         onLocalErase={handleLocalErase}
         onLocalEraseArea={handleLocalEraseArea}
+        onTransformSelected={handleTransformSelected}
+        onRequestTextEdit={handleRequestTextEdit}
       />
 
-      {/* Top Status Bar */}
-      <header className="top-bar">
-        <div className="top-left">
-          <div className="brand-pill">
-            <span className={`conn-dot ${connectionState}`} />
-            <strong>SmartNotebook</strong>
-            <span className="phase-badge">Phase 1</span>
-          </div>
-
-          {notebookStatus && (
-            <button
-              type="button"
-              className="pill-btn"
-              onClick={() => setShowNotebooks(true)}
-              title="Manage Notebooks"
-            >
-              <BookOpen size={14} />
-              <span className="nb-name">{notebookStatus.activeNotebook.title}</span>
-              <span className={`save-chip ${saveStatus}`}>
-                {saveStatus === 'recovered' ? (
-                  <>
-                    <ShieldAlert size={11} /> Recovered
-                  </>
-                ) : saveStatus === 'error' ? (
-                  'Save Err'
-                ) : saveStatus === 'saving' ? (
-                  'Saving…'
-                ) : (
-                  <>
-                    <CheckCircle2 size={11} /> Saved
-                  </>
-                )}
-              </span>
-            </button>
-          )}
-        </div>
-
-        <div className="top-actions">
-          <div className="bg-toggle" role="group" aria-label="Ink accuracy preset">
-            {(['crisp', 'smooth'] as InkStyle[]).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                className={`bg-btn ${inkStyle === mode ? 'active' : ''}`}
-                onClick={() => setInkStyle(mode)}
-              >
-                {mode === 'crisp' ? 'Crisp' : 'Smooth'}
-              </button>
-            ))}
-          </div>
-
-          <div className="bg-toggle" role="group" aria-label="Canvas background">
-            <Grid3X3 size={14} className="bg-icon" />
-            {(['plain', 'ruled', 'graph'] as CanvasBackground[]).map((bg) => (
-              <button
-                key={bg}
-                type="button"
-                className={`bg-btn ${background === bg ? 'active' : ''}`}
-                onClick={() => handleBackgroundChange(bg)}
-              >
-                {bg[0].toUpperCase() + bg.slice(1)}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            className={`pill-btn ${showHud ? 'active' : ''}`}
-            onClick={() => setShowHud((v) => !v)}
-            title="Toggle Latency HUD (L)"
-          >
-            <Activity size={15} /> HUD
-          </button>
-
-          <button
-            type="button"
-            className="pill-btn primary"
-            onClick={() => setShowPairing(true)}
-          >
-            <QrCode size={15} />
-            {connectedPhoneCount > 0 ? `Phone (${connectedPhoneCount})` : 'Pair Phone'}
-          </button>
-        </div>
-      </header>
-
-      {/* Bottom Floating Smartboard Toolbar */}
-      <nav className="toolbar" aria-label="Drawing toolbar">
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
-          onClick={() => setActiveTool('pen')}
-          title="Pen (1)"
+      {/* Inline Editable Text Overlay */}
+      {textEditor && (
+        <div
+          className="text-editor-overlay"
+          style={{ left: Math.max(16, textEditor.screenX), top: Math.max(64, textEditor.screenY) }}
         >
-          <Pen size={17} />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
-          onClick={() => setActiveTool('pencil')}
-          title="Pencil (2)"
-        >
-          <Pencil size={17} />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
-          onClick={() => setActiveTool('highlighter')}
-          title="Highlighter (3)"
-        >
-          <Highlighter size={17} />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
-          onClick={() => setActiveTool('eraser')}
-          title="Stroke Eraser (4)"
-        >
-          <Eraser size={17} />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
-          onClick={() => setActiveTool('area-eraser')}
-          title="Area Eraser — splits strokes (5)"
-        >
-          <CircleSlash size={17} />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'pointer' ? 'active' : ''}`}
-          onClick={() => setActiveTool('pointer')}
-          title="Pointer / Aim (6)"
-        >
-          <MousePointer2 size={17} />
-        </button>
-        <button
-          type="button"
-          className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
-          onClick={() => setActiveTool('pan')}
-          title="Pan (7 / Space)"
-        >
-          <Hand size={17} />
-        </button>
-
-        <div className="divider" />
-
-        <div className="swatches">
-          {PALETTE.map((hex) => (
-            <button
-              key={hex}
-              type="button"
-              className={`swatch ${color === hex ? 'active' : ''}`}
-              style={{ backgroundColor: hex }}
-              onClick={() => setColor(hex)}
-              aria-label={`Color ${hex}`}
-            />
-          ))}
-        </div>
-
-        <div className="divider" />
-
-        <label className="width-slider-wrap" title={`Width ${size.toFixed(1)}px`}>
-          <input
-            type="range"
-            min={1.5}
-            max={24}
-            step={0.5}
-            value={size}
-            onChange={(e) => setSize(Number(e.target.value))}
-            className="width-slider"
+          <textarea
+            autoFocus
+            rows={3}
+            value={textEditor.text}
+            placeholder="Type note…"
+            style={{
+              fontSize: Math.max(14, textEditor.fontSize * viewport.zoom),
+              color: textEditor.color,
+              width: Math.max(180, textEditor.width * viewport.zoom),
+            }}
+            onChange={(e) => setTextEditor({ ...textEditor, text: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setTextEditor(null);
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) commitTextEditor();
+            }}
           />
-          <span className="width-val">{size.toFixed(1)}</span>
-        </label>
+          <div className="text-editor-bar">
+            <label>
+              Size
+              <input
+                type="number"
+                min={10}
+                max={96}
+                value={textEditor.fontSize}
+                onChange={(e) =>
+                  setTextEditor({ ...textEditor, fontSize: Number(e.target.value) || 20 })
+                }
+              />
+            </label>
+            <button type="button" className="btn-secondary" onClick={() => setTextEditor(null)}>
+              Cancel
+            </button>
+            <button type="button" className="pill-btn primary" onClick={commitTextEditor}>
+              Done
+            </button>
+          </div>
+        </div>
+      )}
 
-        <div className="divider" />
-
+      {/* Unobtrusive Fullscreen Handle Pill */}
+      {fullscreenChromeHidden && (
         <button
           type="button"
-          className="tool-btn"
-          onClick={handleUndo}
-          disabled={!canUndo}
-          title="Undo (Ctrl+Z)"
+          className="fullscreen-handle"
+          onClick={toggleFullscreen}
+          title="Expand toolbar"
         >
-          <Undo2 size={17} />
+          <ChevronUp size={14} /> <span className="handle-bar" />
         </button>
-        <button
-          type="button"
-          className="tool-btn"
-          onClick={handleRedo}
-          disabled={!canRedo}
-          title="Redo (Ctrl+Shift+Z)"
-        >
-          <Redo2 size={17} />
-        </button>
+      )}
 
-        <div className="divider" />
+      {!fullscreenChromeHidden && (
+        <>
+          {/* Top Status Bar */}
+          <header className="top-bar">
+            <div className="top-left">
+              <div className="brand-pill">
+                <span className={`conn-dot ${connectionState}`} />
+                <strong>SmartNotebook</strong>
+                <span className="phase-badge">Phase 2</span>
+              </div>
 
-        <button type="button" className="tool-btn" onClick={() => zoomStep(1 / 1.2)} title="Zoom out">
-          <ZoomOut size={16} />
-        </button>
-        <span className="zoom-label">{Math.round(viewport.zoom * 100)}%</span>
-        <button type="button" className="tool-btn" onClick={() => zoomStep(1.2)} title="Zoom in">
-          <ZoomIn size={16} />
-        </button>
-        <button
-          type="button"
-          className="tool-btn"
-          onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
-          title="Reset View"
-        >
-          <Maximize2 size={15} />
-        </button>
-      </nav>
+              {notebookStatus && (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => setShowNotebooks(true)}
+                  title="Manage Notebooks"
+                >
+                  <BookOpen size={14} />
+                  <span className="nb-name">{notebookStatus.activeNotebook.title}</span>
+                  <span className={`save-chip ${saveStatus}`}>
+                    {saveStatus === 'recovered' ? (
+                      <>
+                        <ShieldAlert size={11} /> Recovered
+                      </>
+                    ) : saveStatus === 'error' ? (
+                      'Save Err'
+                    ) : saveStatus === 'saving' ? (
+                      'Saving…'
+                    ) : (
+                      <>
+                        <CheckCircle2 size={11} /> Saved
+                      </>
+                    )}
+                  </span>
+                </button>
+              )}
+            </div>
 
-      {showHud && (
-        <LatencyHud
-          stats={hudStats}
-          strokeCount={strokes.length}
-          zoom={viewport.zoom}
-          onReset={() => {
-            metricsRef.current.reset();
-            setHudStats(metricsRef.current.getSnapshot());
-          }}
-          onClose={() => setShowHud(false)}
-        />
+            <div className="top-actions">
+              <div className="bg-toggle" role="group" aria-label="Ink accuracy preset">
+                {(['crisp', 'smooth'] as InkStyle[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={`bg-btn ${inkStyle === mode ? 'active' : ''}`}
+                    onClick={() => setInkStyle(mode)}
+                  >
+                    {mode === 'crisp' ? 'Crisp' : 'Smooth'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="bg-toggle" role="group" aria-label="Canvas background">
+                <Grid3X3 size={14} className="bg-icon" />
+                {(['plain', 'ruled', 'graph'] as CanvasBackground[]).map((bg) => (
+                  <button
+                    key={bg}
+                    type="button"
+                    className={`bg-btn ${background === bg ? 'active' : ''}`}
+                    onClick={() => handleBackgroundChange(bg)}
+                  >
+                    {bg[0].toUpperCase() + bg.slice(1)}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                className={`pill-btn ${showLayers ? 'active' : ''}`}
+                onClick={() => setShowLayers((v) => !v)}
+                title="Toggle Layers"
+              >
+                <Layers size={15} /> Layers ({layers.length})
+              </button>
+
+              <button
+                type="button"
+                className={`pill-btn ${showHud ? 'active' : ''}`}
+                onClick={() => setShowHud((v) => !v)}
+                title="Toggle Latency HUD (L)"
+              >
+                <Activity size={15} /> HUD
+              </button>
+
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={toggleFullscreen}
+                title="True Fullscreen"
+              >
+                {fullscreenChromeHidden ? <Minimize size={15} /> : <Maximize size={15} />}
+              </button>
+
+              <button
+                type="button"
+                className="pill-btn primary"
+                onClick={() => setShowPairing(true)}
+              >
+                <QrCode size={15} />
+                {connectedPhoneCount > 0 ? `Phone (${connectedPhoneCount})` : 'Pair Phone'}
+              </button>
+            </div>
+          </header>
+
+          {/* Selection Action Bar */}
+          {selectedIds.length > 0 && activeTool === 'lasso' && (
+            <div className="selection-bar">
+              <span className="sel-count">{selectedIds.length} selected</span>
+              <button
+                type="button"
+                className="sel-btn"
+                onClick={() => setClipboardIds([...selectedIds])}
+                title="Copy (Ctrl+C)"
+              >
+                <Copy size={14} /> Copy
+              </button>
+              <button
+                type="button"
+                className="sel-btn"
+                disabled={clipboardIds.length === 0}
+                onClick={() => handleDuplicate(clipboardIds, 32)}
+                title="Paste (Ctrl+V)"
+              >
+                <ClipboardPaste size={14} /> Paste
+              </button>
+              <button
+                type="button"
+                className="sel-btn"
+                onClick={() => handleDuplicate(selectedIds, 24)}
+                title="Duplicate (Ctrl+D)"
+              >
+                <Copy size={14} /> Dup
+              </button>
+              <button
+                type="button"
+                className="sel-btn danger"
+                onClick={handleDeleteSelected}
+                title="Delete (Del)"
+              >
+                <Trash2 size={14} /> Delete
+              </button>
+            </div>
+          )}
+
+          {/* Bottom Floating Smartboard Toolbar */}
+          <nav className="toolbar" aria-label="Drawing toolbar">
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pen')}
+              title="Pen (1)"
+            >
+              <Pen size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pencil')}
+              title="Pencil (2)"
+            >
+              <Pencil size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
+              onClick={() => setActiveTool('highlighter')}
+              title="Highlighter (3)"
+            >
+              <Highlighter size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
+              onClick={() => setActiveTool('eraser')}
+              title="Stroke Eraser (4)"
+            >
+              <Eraser size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
+              onClick={() => setActiveTool('area-eraser')}
+              title="Area Eraser (5)"
+            >
+              <CircleSlash size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'lasso' ? 'active' : ''}`}
+              onClick={() => setActiveTool('lasso')}
+              title="Lasso / Select (6)"
+            >
+              <Lasso size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'text' ? 'active' : ''}`}
+              onClick={() => setActiveTool('text')}
+              title="Text Box (7)"
+            >
+              <Type size={17} />
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={() => fileInputRef.current?.click()}
+              title="Import Image (PNG/JPG/WebP) or Ctrl+V paste"
+            >
+              <ImagePlus size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'pointer' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pointer')}
+              title="Pointer / Aim (8)"
+            >
+              <MousePointer2 size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
+              onClick={() => setActiveTool('pan')}
+              title="Pan (9 / Space)"
+            >
+              <Hand size={17} />
+            </button>
+
+            <div className="divider" />
+
+            <div className="swatches">
+              {PALETTE.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  className={`swatch ${color === hex ? 'active' : ''}`}
+                  style={{ backgroundColor: hex }}
+                  onClick={() => setColor(hex)}
+                  aria-label={`Color ${hex}`}
+                />
+              ))}
+            </div>
+
+            <div className="divider" />
+
+            <label className="width-slider-wrap" title={`Width ${size.toFixed(1)}px`}>
+              <input
+                type="range"
+                min={1.5}
+                max={24}
+                step={0.5}
+                value={size}
+                onChange={(e) => setSize(Number(e.target.value))}
+                className="width-slider"
+              />
+              <span className="width-val">{size.toFixed(1)}</span>
+            </label>
+
+            <div className="divider" />
+
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={handleUndo}
+              disabled={!canUndo}
+              title="Undo (Ctrl+Z)"
+            >
+              <Undo2 size={17} />
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={handleRedo}
+              disabled={!canRedo}
+              title="Redo (Ctrl+Shift+Z)"
+            >
+              <Redo2 size={17} />
+            </button>
+
+            <div className="divider" />
+
+            <button type="button" className="tool-btn" onClick={() => zoomStep(1 / 1.2)} title="Zoom out">
+              <ZoomOut size={16} />
+            </button>
+            <span className="zoom-label">{Math.round(viewport.zoom * 100)}%</span>
+            <button type="button" className="tool-btn" onClick={() => zoomStep(1.2)} title="Zoom in">
+              <ZoomIn size={16} />
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
+              title="Reset View"
+            >
+              <Maximize2 size={15} />
+            </button>
+          </nav>
+
+          {showHud && (
+            <LatencyHud
+              stats={hudStats}
+              strokeCount={strokes.length}
+              zoom={viewport.zoom}
+              onReset={() => {
+                metricsRef.current.reset();
+                setHudStats(metricsRef.current.getSnapshot());
+              }}
+              onClose={() => setShowHud(false)}
+            />
+          )}
+
+          {showLayers && (
+            <LayersPanel
+              layers={layers}
+              activeLayerId={activeLayerId}
+              onSelectActive={(layerId) => clientRef.current?.sendRaw({ type: 'layer:set-active', layerId })}
+              onCreate={(name) => {
+                const env = clientRef.current?.nextOp();
+                if (env) clientRef.current?.sendRaw({ type: 'layer:create', ...env, name });
+              }}
+              onUpdate={(layerId, patch) => {
+                const env = clientRef.current?.nextOp();
+                if (env) clientRef.current?.sendRaw({ type: 'layer:update', ...env, layerId, ...patch });
+              }}
+              onReorder={(orderedIds) => {
+                const env = clientRef.current?.nextOp();
+                if (env) clientRef.current?.sendRaw({ type: 'layer:reorder', ...env, orderedIds });
+              }}
+              onClose={() => setShowLayers(false)}
+            />
+          )}
+        </>
       )}
 
       <PairingApprovalToast

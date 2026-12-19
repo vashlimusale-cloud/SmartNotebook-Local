@@ -8,26 +8,36 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Group, Layer, Line, Stage } from 'react-konva';
+import { Group, Image as KonvaImage, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import {
   buildStrokeOutline,
   drawActiveStroke2D,
   drawRemoteCursor2D,
   extractCoalescedSamples,
+  getImageBBox,
+  getStrokeBBox,
+  getTextBBox,
   getToolDefaultOpacity,
   getVisibleWorldRect,
   hitTestStroke,
   isDuplicateSample,
   screenToWorld,
+  SpatialIndex,
+  unionBBoxes,
   zoomAroundScreenPoint,
   type ActiveStrokeRenderData,
   type ActiveTool,
+  type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
+  type ImageObject,
   type InkPoint,
   type InkStyle,
+  type LayerRecord,
+  type Point2D,
   type RemoteCursor,
   type StrokeRecord,
+  type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
 
@@ -53,6 +63,47 @@ const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord
       listening={false}
       perfectDrawEnabled={false}
       globalCompositeOperation={stroke.tool === 'highlighter' ? 'multiply' : 'source-over'}
+    />
+  );
+});
+
+const PadImageItem = memo(function PadImageItem({ image }: { image: ImageObject }) {
+  const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
+  const src = `/api/assets/${image.notebookId}/${image.assetId}`;
+
+  useEffect(() => {
+    const el = new window.Image();
+    el.onload = () => setImgEl(el);
+    el.src = src;
+    return () => {
+      el.onload = null;
+    };
+  }, [src]);
+
+  if (!imgEl) {
+    return (
+      <Rect
+        x={image.x}
+        y={image.y}
+        width={image.width}
+        height={image.height}
+        rotation={image.rotation}
+        fill="#f1f5f9"
+        stroke="#cbd5e1"
+        strokeWidth={1}
+        listening={false}
+      />
+    );
+  }
+  return (
+    <KonvaImage
+      image={imgEl}
+      x={image.x}
+      y={image.y}
+      width={image.width}
+      height={image.height}
+      rotation={image.rotation}
+      listening={false}
     />
   );
 });
@@ -84,15 +135,15 @@ const BackgroundGrid = memo(function BackgroundGrid({
       lines.push({
         key: `r-${y}`,
         points: [rect.x, y, rect.x + rect.width, y],
-        color: major ? '#cbd5e1' : '#e2e8f0',
-        strokeWidth: (major ? 1.2 : 1) / viewport.zoom,
+        color: major ? '#b8c7d9' : '#d8e1ec',
+        strokeWidth: (major ? 1.15 : 0.85) / viewport.zoom,
       });
     }
     lines.push({
       key: 'margin',
       points: [96, rect.y, 96, rect.y + rect.height],
-      color: '#fda4af',
-      strokeWidth: 1.25 / viewport.zoom,
+      color: '#fb7185',
+      strokeWidth: 1.3 / viewport.zoom,
     });
   } else {
     for (let x = startX; x <= endX; x += step) {
@@ -100,8 +151,8 @@ const BackgroundGrid = memo(function BackgroundGrid({
       lines.push({
         key: `gx-${x}`,
         points: [x, rect.y, x, rect.y + rect.height],
-        color: major ? '#cbd5e1' : '#e8edf3',
-        strokeWidth: (major ? 1.15 : 0.8) / viewport.zoom,
+        color: major ? '#b8cde2' : '#e2ebf4',
+        strokeWidth: (major ? 1.1 : 0.75) / viewport.zoom,
       });
     }
     for (let y = startY; y <= endY; y += step) {
@@ -109,8 +160,8 @@ const BackgroundGrid = memo(function BackgroundGrid({
       lines.push({
         key: `gy-${y}`,
         points: [rect.x, y, rect.x + rect.width, y],
-        color: major ? '#cbd5e1' : '#e8edf3',
-        strokeWidth: (major ? 1.15 : 0.8) / viewport.zoom,
+        color: major ? '#b8cde2' : '#e2ebf4',
+        strokeWidth: (major ? 1.1 : 0.75) / viewport.zoom,
       });
     }
   }
@@ -141,6 +192,10 @@ export interface PadActiveInkHandle {
 
 export interface WritingPadProps {
   strokes: StrokeRecord[];
+  texts: TextObject[];
+  images: ImageObject[];
+  layers: LayerRecord[];
+  activeLayerId: string;
   background: CanvasBackground;
   viewport: ViewportState;
   onViewportChange: (vp: ViewportState) => void;
@@ -149,6 +204,10 @@ export interface WritingPadProps {
   inkStyle: InkStyle;
   color: string;
   size: number;
+  selectedIds: string[];
+  onSelectionChange: (ids: string[]) => void;
+  doubleTapPanEnabled: boolean;
+  onDoubleTapToggleTool: () => void;
   onStrokeStart: (
     tool: DrawingTool,
     style: InkStyle,
@@ -160,6 +219,8 @@ export interface WritingPadProps {
   onStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
   onErase: (strokeIds: string[]) => void;
   onEraseArea: (cx: number, cy: number, radius: number) => void;
+  onTransformSelected: (ids: string[], tx: AffineTransform) => void;
+  onRequestTextAt: (worldX: number, worldY: number) => void;
   onCursorMove: (x: number, y: number, tool: ActiveTool, color: string, size: number) => void;
   onCursorHide: () => void;
 }
@@ -172,6 +233,10 @@ interface PointerPos {
 export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(function WritingPad(
   {
     strokes,
+    texts,
+    images,
+    layers,
+    activeLayerId,
     background,
     viewport,
     onViewportChange,
@@ -180,11 +245,17 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     inkStyle,
     color,
     size,
+    selectedIds,
+    onSelectionChange,
+    doubleTapPanEnabled,
+    onDoubleTapToggleTool,
     onStrokeStart,
     onStrokeAppend,
     onStrokeCommit,
     onErase,
     onEraseArea,
+    onTransformSelected,
+    onRequestTextAt,
     onCursorMove,
     onCursorHide,
   },
@@ -199,19 +270,50 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   const dimsRef = useRef(dims);
   dimsRef.current = dims;
 
+  const spatialIndex = useMemo(() => {
+    const idx = new SpatialIndex();
+    idx.rebuild(strokes, texts, images, layers[0]?.id ?? 'layer-notes');
+    return idx;
+  }, [strokes, texts, images, layers]);
+
+  const sortedLayers = useMemo(() => [...layers].sort((a, b) => a.order - b.order), [layers]);
+  const editableLayerIds = useMemo(
+    () => new Set(layers.filter((l) => l.visible && !l.locked).map((l) => l.id)),
+    [layers],
+  );
+  const isActiveLayerEditable = editableLayerIds.has(activeLayerId);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectionBBox = useMemo(() => {
+    if (selectedIds.length === 0) return null;
+    const boxes = [];
+    for (const s of strokes) {
+      if (selectedSet.has(s.id)) boxes.push(getStrokeBBox(s));
+    }
+    for (const t of texts) {
+      if (selectedSet.has(t.id)) boxes.push(getTextBBox(t));
+    }
+    for (const img of images) {
+      if (selectedSet.has(img.id)) boxes.push(getImageBBox(img));
+    }
+    return unionBBoxes(boxes);
+  }, [selectedIds, selectedSet, strokes, texts, images]);
+
   const activeStrokesRef = useRef<Map<string, { data: ActiveStrokeRenderData; points: InkPoint[] }>>(
     new Map(),
   );
   const localPointerRef = useRef<RemoteCursor | null>(null);
+  const lassoPtsRef = useRef<Point2D[]>([]);
+  const dragSelRef = useRef<{ startWorldX: number; startWorldY: number; dx: number; dy: number } | null>(
+    null,
+  );
+  const lastTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
   const overlayRafRef = useRef<number | null>(null);
 
   const pointersRef = useRef<Map<number, PointerPos>>(new Map());
-  const pinchRef = useRef<{
-    dist: number;
-    midX: number;
-    midY: number;
-    vp: ViewportState;
-  } | null>(null);
+  const pinchRef = useRef<{ dist: number; midX: number; midY: number; vp: ViewportState } | null>(
+    null,
+  );
   const activeStrokeIdRef = useRef<string | null>(null);
   const drawingPointerIdRef = useRef<number | null>(null);
   const lastSampleRef = useRef<{ x: number; y: number; t: number } | null>(null);
@@ -223,9 +325,9 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   const erasedRef = useRef<Set<string>>(new Set());
   const isErasingRef = useRef(false);
   const isPointingRef = useRef(false);
+  const isLassoingRef = useRef(false);
   const lastAreaEraseMsRef = useRef(0);
 
-  // Throttled rAF cursor emitter
   const pendingCursorRef = useRef<{
     x: number;
     y: number;
@@ -262,19 +364,61 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    if (activeStrokesRef.current.size > 0 || localPointerRef.current) {
+    if (
+      activeStrokesRef.current.size > 0 ||
+      localPointerRef.current ||
+      lassoPtsRef.current.length > 1 ||
+      (activeTool === 'lasso' && selectionBBox)
+    ) {
       ctx.save();
       ctx.translate(vp.x, vp.y);
       ctx.scale(vp.zoom, vp.zoom);
       for (const entry of activeStrokesRef.current.values()) {
         drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
       }
+      if (activeTool === 'lasso' && selectionBBox) {
+        const dx = dragSelRef.current?.dx ?? 0;
+        const dy = dragSelRef.current?.dy ?? 0;
+        ctx.save();
+        ctx.strokeStyle = '#2563eb';
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.08)';
+        ctx.lineWidth = 1.6 / vp.zoom;
+        ctx.setLineDash([6 / vp.zoom, 4 / vp.zoom]);
+        ctx.fillRect(
+          selectionBBox.minX + dx,
+          selectionBBox.minY + dy,
+          selectionBBox.maxX - selectionBBox.minX,
+          selectionBBox.maxY - selectionBBox.minY,
+        );
+        ctx.strokeRect(
+          selectionBBox.minX + dx,
+          selectionBBox.minY + dy,
+          selectionBBox.maxX - selectionBBox.minX,
+          selectionBBox.maxY - selectionBBox.minY,
+        );
+        ctx.restore();
+      }
+      if (lassoPtsRef.current.length > 1) {
+        const pts = lassoPtsRef.current;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.1)';
+        ctx.fill();
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1.6 / vp.zoom;
+        ctx.setLineDash([6 / vp.zoom, 4 / vp.zoom]);
+        ctx.stroke();
+        ctx.restore();
+      }
       if (localPointerRef.current) {
         drawRemoteCursor2D(ctx, localPointerRef.current, vp.zoom);
       }
       ctx.restore();
     }
-  }, []);
+  }, [activeTool, selectionBBox]);
 
   const scheduleOverlayDraw = useCallback(() => {
     if (overlayRafRef.current !== null) return;
@@ -299,15 +443,11 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       },
       removeStrokeDeferred(strokeId) {
         requestAnimationFrame(() => {
-          if (activeStrokesRef.current.delete(strokeId)) {
-            drawOverlayNow();
-          }
+          if (activeStrokesRef.current.delete(strokeId)) drawOverlayNow();
         });
       },
       clearStrokeNow(strokeId) {
-        if (activeStrokesRef.current.delete(strokeId)) {
-          drawOverlayNow();
-        }
+        if (activeStrokesRef.current.delete(strokeId)) drawOverlayNow();
       },
       clearAll() {
         activeStrokesRef.current.clear();
@@ -343,7 +483,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       canvas.height = targetH;
     }
     drawOverlayNow();
-  }, [dims, viewport, drawOverlayNow]);
+  }, [dims, viewport, selectionBBox, activeTool, drawOverlayNow]);
 
   useEffect(() => {
     onVisibleRectChange(getVisibleWorldRect(viewport, dims.width, dims.height));
@@ -372,9 +512,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       flushBatch();
       return;
     }
-    if (flushRafRef.current === null) {
-      flushRafRef.current = requestAnimationFrame(flushBatch);
-    }
+    if (flushRafRef.current === null) flushRafRef.current = requestAnimationFrame(flushBatch);
     if (flushFallbackTimerRef.current === null) {
       flushFallbackTimerRef.current = window.setTimeout(flushBatch, 10);
     }
@@ -425,13 +563,9 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !('onpointerrawupdate' in el)) return;
-    const onRaw = (ev: Event) => {
-      captureDrawingEvent(ev as PointerEvent);
-    };
+    const onRaw = (ev: Event) => captureDrawingEvent(ev as PointerEvent);
     el.addEventListener('pointerrawupdate', onRaw, { passive: true });
-    return () => {
-      el.removeEventListener('pointerrawupdate', onRaw);
-    };
+    return () => el.removeEventListener('pointerrawupdate', onRaw);
   }, [captureDrawingEvent]);
 
   const cancelActiveStroke = useCallback(() => {
@@ -452,9 +586,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       lastSampleRef.current = null;
       onStrokeCommit(id, finalPts);
       requestAnimationFrame(() => {
-        if (activeStrokesRef.current.delete(id)) {
-          drawOverlayNow();
-        }
+        if (activeStrokesRef.current.delete(id)) drawOverlayNow();
       });
     }
   }, [onStrokeCommit, drawOverlayNow]);
@@ -486,6 +618,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       const hits: string[] = [];
       for (const s of strokes) {
         if (erasedRef.current.has(s.id)) continue;
+        if (!editableLayerIds.has(s.layerId ?? layers[0]?.id ?? 'layer-notes')) continue;
         if (hitTestStroke(s, world.x, world.y, radius)) {
           erasedRef.current.add(s.id);
           hits.push(s.id);
@@ -493,7 +626,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       }
       if (hits.length > 0) onErase(hits);
     },
-    [activeTool, color, size, strokes, onErase, onEraseArea, scheduleOverlayDraw, emitCursorThrottled],
+    [activeTool, color, size, strokes, editableLayerIds, layers, onErase, onEraseArea, scheduleOverlayDraw, emitCursorThrottled],
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -509,10 +642,25 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       // ignore
     }
 
+    // Optional Double-Tap Toggle (Pen <-> Pan), default OFF
+    if (doubleTapPanEnabled && pointersRef.current.size === 1) {
+      const now = Date.now();
+      const prev = lastTapRef.current;
+      if (prev && now - prev.t < 260 && Math.hypot(sx - prev.x, sy - prev.y) < 28) {
+        lastTapRef.current = null;
+        cancelActiveStroke();
+        onDoubleTapToggleTool();
+        return;
+      }
+      lastTapRef.current = { t: now, x: sx, y: sy };
+    }
+
     if (pointersRef.current.size === 2) {
       cancelActiveStroke();
       isErasingRef.current = false;
       isPointingRef.current = false;
+      isLassoingRef.current = false;
+      dragSelRef.current = null;
       panStartRef.current = null;
       localPointerRef.current = null;
       onCursorHide();
@@ -528,9 +676,33 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
 
     if (pointersRef.current.size > 2) return;
 
+    const world = screenToWorld(sx, sy, viewport);
+
+    if (activeTool === 'text') {
+      if (isActiveLayerEditable) onRequestTextAt(world.x, world.y);
+      return;
+    }
+
+    if (activeTool === 'lasso') {
+      // If tapping inside current selection box -> drag to move selected items!
+      if (
+        selectionBBox &&
+        world.x >= selectionBBox.minX &&
+        world.x <= selectionBBox.maxX &&
+        world.y >= selectionBBox.minY &&
+        world.y <= selectionBBox.maxY
+      ) {
+        dragSelRef.current = { startWorldX: world.x, startWorldY: world.y, dx: 0, dy: 0 };
+        return;
+      }
+      isLassoingRef.current = true;
+      lassoPtsRef.current = [{ x: world.x, y: world.y }];
+      drawOverlayNow();
+      return;
+    }
+
     if (activeTool === 'pointer') {
       isPointingRef.current = true;
-      const world = screenToWorld(sx, sy, viewport);
       localPointerRef.current = {
         sessionId: 'local',
         deviceLabel: 'You',
@@ -558,8 +730,9 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       return;
     }
 
+    if (!isActiveLayerEditable) return;
+
     drawingPointerIdRef.current = e.pointerId;
-    const world = screenToWorld(sx, sy, viewport);
     const point: InkPoint = {
       x: world.x,
       y: world.y,
@@ -616,6 +789,21 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       return;
     }
 
+    if (dragSelRef.current) {
+      const w = screenToWorld(sx, sy, viewportRef.current);
+      dragSelRef.current.dx = w.x - dragSelRef.current.startWorldX;
+      dragSelRef.current.dy = w.y - dragSelRef.current.startWorldY;
+      scheduleOverlayDraw();
+      return;
+    }
+
+    if (isLassoingRef.current) {
+      const w = screenToWorld(sx, sy, viewportRef.current);
+      lassoPtsRef.current.push(w);
+      scheduleOverlayDraw();
+      return;
+    }
+
     if (isPointingRef.current) {
       const world = screenToWorld(sx, sy, viewportRef.current);
       localPointerRef.current = {
@@ -659,8 +847,39 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       // ignore
     }
 
-    if (pointersRef.current.size < 2) {
-      pinchRef.current = null;
+    if (pointersRef.current.size < 2) pinchRef.current = null;
+
+    if (dragSelRef.current && pointersRef.current.size === 0) {
+      const drag = dragSelRef.current;
+      dragSelRef.current = null;
+      if (selectionBBox && (Math.abs(drag.dx) > 1 || Math.abs(drag.dy) > 1)) {
+        onTransformSelected(selectedIds, {
+          dx: drag.dx,
+          dy: drag.dy,
+          scaleX: 1,
+          scaleY: 1,
+          rotationDeg: 0,
+          anchorX: selectionBBox.minX,
+          anchorY: selectionBBox.minY,
+        });
+      }
+      drawOverlayNow();
+      return;
+    }
+
+    if (isLassoingRef.current && pointersRef.current.size === 0) {
+      isLassoingRef.current = false;
+      const poly = lassoPtsRef.current;
+      lassoPtsRef.current = [];
+      if (poly.length <= 4 && poly[0]) {
+        const hits = spatialIndex.queryPoint(poly[0].x, poly[0].y, 14 / viewport.zoom, editableLayerIds);
+        onSelectionChange(hits.length > 0 ? [hits[hits.length - 1].id] : []);
+      } else {
+        const hits = spatialIndex.queryLasso(poly, editableLayerIds);
+        onSelectionChange(hits.map((h) => h.id));
+      }
+      drawOverlayNow();
+      return;
     }
 
     if (isPointingRef.current && pointersRef.current.size === 0) {
@@ -670,9 +889,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       onCursorHide();
     }
 
-    if (panStartRef.current && pointersRef.current.size === 0) {
-      panStartRef.current = null;
-    }
+    if (panStartRef.current && pointersRef.current.size === 0) panStartRef.current = null;
 
     if (isErasingRef.current && pointersRef.current.size === 0) {
       isErasingRef.current = false;
@@ -684,7 +901,6 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
 
     if (activeStrokeIdRef.current && drawingPointerIdRef.current === e.pointerId) {
       captureDrawingEvent(e.nativeEvent);
-
       if (flushRafRef.current !== null) {
         cancelAnimationFrame(flushRafRef.current);
         flushRafRef.current = null;
@@ -702,12 +918,12 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       onStrokeCommit(id, finalPts);
       onCursorHide();
       requestAnimationFrame(() => {
-        if (activeStrokesRef.current.delete(id)) {
-          drawOverlayNow();
-        }
+        if (activeStrokesRef.current.delete(id)) drawOverlayNow();
       });
     }
   };
+
+  const fallbackLayerId = layers[0]?.id ?? 'layer-notes';
 
   return (
     <div
@@ -735,11 +951,37 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
             height={dims.height}
           />
         </Layer>
-        <Layer listening={false}>
-          {strokes.map((s) => (
-            <StrokeShape key={s.id} stroke={s} />
-          ))}
-        </Layer>
+        {sortedLayers.map((layer) => {
+          if (!layer.visible) return null;
+          const layerImages = images.filter((img) => img.layerId === layer.id);
+          const layerStrokes = strokes.filter((s) => (s.layerId ?? fallbackLayerId) === layer.id);
+          const layerTexts = texts.filter((t) => t.layerId === layer.id);
+          return (
+            <Layer key={layer.id} listening={false}>
+              {layerImages.map((img) => (
+                <PadImageItem key={img.id} image={img} />
+              ))}
+              {layerStrokes.map((s) => (
+                <StrokeShape key={s.id} stroke={s} />
+              ))}
+              {layerTexts.map((t) => (
+                <Text
+                  key={t.id}
+                  x={t.x}
+                  y={t.y}
+                  width={t.width}
+                  text={t.text}
+                  fontSize={t.fontSize}
+                  fill={t.color}
+                  rotation={t.rotation}
+                  fontFamily="'Segoe UI', system-ui, sans-serif"
+                  lineHeight={1.32}
+                  listening={false}
+                />
+              ))}
+            </Layer>
+          );
+        })}
       </Stage>
       <canvas
         ref={overlayCanvasRef}

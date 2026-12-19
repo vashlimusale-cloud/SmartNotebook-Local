@@ -8,35 +8,53 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
+import {
+  Group,
+  Image as KonvaImage,
+  Layer,
+  Line,
+  Rect,
+  Stage,
+  Text,
+  Transformer,
+} from 'react-konva';
+import type Konva from 'konva';
 import {
   buildStrokeOutline,
   drawActiveStroke2D,
   drawRemoteCursor2D,
   extractCoalescedSamples,
+  getImageBBox,
+  getStrokeBBox,
+  getTextBBox,
   getToolDefaultOpacity,
   getVisibleWorldRect,
   hitTestStroke,
   isDuplicateSample,
   screenToWorld,
+  SpatialIndex,
+  unionBBoxes,
+  worldToScreen,
   zoomAroundScreenPoint,
   type ActiveStrokeRenderData,
   type ActiveTool,
+  type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
+  type ImageObject,
   type InkPoint,
   type InkStyle,
+  type LayerRecord,
   type PhoneFrame,
+  type Point2D,
   type RemoteCursor,
   type StrokeRecord,
+  type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { getHostHttpOrigin } from '../lib/hostClient';
 
-interface StrokeShapeProps {
-  stroke: StrokeRecord;
-}
-
-const StrokeShape = memo(function StrokeShape({ stroke }: StrokeShapeProps) {
+const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord }) {
   const points = useMemo(
     () =>
       buildStrokeOutline(
@@ -48,7 +66,6 @@ const StrokeShape = memo(function StrokeShape({ stroke }: StrokeShapeProps) {
       ),
     [stroke.points, stroke.tool, stroke.size, stroke.committed, stroke.style],
   );
-
   if (points.length < 4) return null;
 
   return (
@@ -64,19 +81,63 @@ const StrokeShape = memo(function StrokeShape({ stroke }: StrokeShapeProps) {
   );
 });
 
-interface BackgroundGridProps {
-  background: CanvasBackground;
-  viewport: ViewportState;
-  width: number;
-  height: number;
-}
+const CanvasImageItem = memo(function CanvasImageItem({ image }: { image: ImageObject }) {
+  const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
+  const src = `${getHostHttpOrigin()}/api/assets/${image.notebookId}/${image.assetId}`;
 
+  useEffect(() => {
+    const el = new window.Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => setImgEl(el);
+    el.src = src;
+    return () => {
+      el.onload = null;
+    };
+  }, [src]);
+
+  if (!imgEl) {
+    return (
+      <Rect
+        x={image.x}
+        y={image.y}
+        width={image.width}
+        height={image.height}
+        rotation={image.rotation}
+        fill="#f1f5f9"
+        stroke="#cbd5e1"
+        strokeWidth={1}
+        listening={false}
+      />
+    );
+  }
+
+  return (
+    <KonvaImage
+      image={imgEl}
+      x={image.x}
+      y={image.y}
+      width={image.width}
+      height={image.height}
+      rotation={image.rotation}
+      listening={false}
+    />
+  );
+});
+
+/**
+ * Bright, crisp high-contrast paper & grid backgrounds (Phase 2 UX polish).
+ */
 const BackgroundGrid = memo(function BackgroundGrid({
   background,
   viewport,
   width,
   height,
-}: BackgroundGridProps) {
+}: {
+  background: CanvasBackground;
+  viewport: ViewportState;
+  width: number;
+  height: number;
+}) {
   if (background === 'plain') return null;
 
   const rect = getVisibleWorldRect(viewport, width, height);
@@ -94,15 +155,15 @@ const BackgroundGrid = memo(function BackgroundGrid({
       lines.push({
         key: `r-${y}`,
         points: [rect.x, y, rect.x + rect.width, y],
-        color: major ? '#cbd5e1' : '#e2e8f0',
-        strokeWidth: (major ? 1.2 : 1) / viewport.zoom,
+        color: major ? '#b8c7d9' : '#d8e1ec',
+        strokeWidth: (major ? 1.15 : 0.85) / viewport.zoom,
       });
     }
     lines.push({
       key: 'margin',
       points: [96, rect.y, 96, rect.y + rect.height],
-      color: '#fda4af',
-      strokeWidth: 1.25 / viewport.zoom,
+      color: '#fb7185',
+      strokeWidth: 1.3 / viewport.zoom,
     });
   } else if (background === 'graph') {
     for (let x = startX; x <= endX; x += step) {
@@ -110,8 +171,8 @@ const BackgroundGrid = memo(function BackgroundGrid({
       lines.push({
         key: `gx-${x}`,
         points: [x, rect.y, x, rect.y + rect.height],
-        color: major ? '#cbd5e1' : '#e8edf3',
-        strokeWidth: (major ? 1.15 : 0.8) / viewport.zoom,
+        color: major ? '#b8cde2' : '#e2ebf4',
+        strokeWidth: (major ? 1.1 : 0.75) / viewport.zoom,
       });
     }
     for (let y = startY; y <= endY; y += step) {
@@ -119,8 +180,8 @@ const BackgroundGrid = memo(function BackgroundGrid({
       lines.push({
         key: `gy-${y}`,
         points: [rect.x, y, rect.x + rect.width, y],
-        color: major ? '#cbd5e1' : '#e8edf3',
-        strokeWidth: (major ? 1.15 : 0.8) / viewport.zoom,
+        color: major ? '#b8cde2' : '#e2ebf4',
+        strokeWidth: (major ? 1.1 : 0.75) / viewport.zoom,
       });
     }
   }
@@ -153,6 +214,10 @@ export interface ActiveInkHandle {
 
 export interface SmartboardCanvasProps {
   strokes: StrokeRecord[];
+  texts: TextObject[];
+  images: ImageObject[];
+  layers: LayerRecord[];
+  activeLayerId: string;
   background: CanvasBackground;
   viewport: ViewportState;
   onViewportChange: (vp: ViewportState) => void;
@@ -160,6 +225,8 @@ export interface SmartboardCanvasProps {
   inkStyle: InkStyle;
   color: string;
   size: number;
+  selectedIds: string[];
+  onSelectionChange: (ids: string[]) => void;
   phoneFrames: PhoneFrame[];
   onActiveRenderTime?: (ms: number) => void;
   onLocalStrokeStart: (
@@ -173,12 +240,18 @@ export interface SmartboardCanvasProps {
   onLocalStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
   onLocalErase: (strokeIds: string[]) => void;
   onLocalEraseArea: (cx: number, cy: number, radius: number) => void;
+  onTransformSelected: (ids: string[], tx: AffineTransform) => void;
+  onRequestTextEdit: (existing: TextObject | null, worldX: number, worldY: number) => void;
 }
 
 export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProps>(
   function SmartboardCanvas(
     {
       strokes,
+      texts,
+      images,
+      layers,
+      activeLayerId,
       background,
       viewport,
       onViewportChange,
@@ -186,6 +259,8 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       inkStyle,
       color,
       size,
+      selectedIds,
+      onSelectionChange,
       phoneFrames,
       onActiveRenderTime,
       onLocalStrokeStart,
@@ -193,11 +268,16 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       onLocalStrokeCommit,
       onLocalErase,
       onLocalEraseArea,
+      onTransformSelected,
+      onRequestTextEdit,
     },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
     const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+    const selectionRectRef = useRef<Konva.Rect>(null);
+    const transformerRef = useRef<Konva.Transformer>(null);
+
     const [dims, setDims] = useState({ width: window.innerWidth, height: window.innerHeight });
 
     const viewportRef = useRef(viewport);
@@ -207,11 +287,62 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     const onActiveRenderTimeRef = useRef(onActiveRenderTime);
     onActiveRenderTimeRef.current = onActiveRenderTime;
 
-    // Active strokes & live remote cursors render strictly on 2D overlay canvas (0 React renders)
+    // Spatial index (rbush) kept synced whenever committed objects change
+    const spatialIndex = useMemo(() => {
+      const idx = new SpatialIndex();
+      idx.rebuild(strokes, texts, images, layers[0]?.id ?? 'layer-notes');
+      return idx;
+    }, [strokes, texts, images, layers]);
+
+    const sortedLayers = useMemo(() => [...layers].sort((a, b) => a.order - b.order), [layers]);
+    const editableLayerIds = useMemo(
+      () => new Set(layers.filter((l) => l.visible && !l.locked).map((l) => l.id)),
+      [layers],
+    );
+    const isActiveLayerEditable = editableLayerIds.has(activeLayerId);
+
+    const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+    const selectionBBox = useMemo(() => {
+      if (selectedIds.length === 0) return null;
+      const boxes = [];
+      for (const s of strokes) {
+        if (selectedSet.has(s.id)) boxes.push(getStrokeBBox(s));
+      }
+      for (const t of texts) {
+        if (selectedSet.has(t.id)) boxes.push(getTextBBox(t));
+      }
+      for (const img of images) {
+        if (selectedSet.has(img.id)) boxes.push(getImageBBox(img));
+      }
+      return unionBBoxes(boxes);
+    }, [selectedIds, selectedSet, strokes, texts, images]);
+
+    // Bind Konva Transformer to the selection bounding rect whenever selection changes
+    useEffect(() => {
+      const tr = transformerRef.current;
+      const rectNode = selectionRectRef.current;
+      if (!tr) return;
+      if (activeTool === 'lasso' && rectNode && selectionBBox) {
+        rectNode.position({ x: selectionBBox.minX, y: selectionBBox.minY });
+        rectNode.size({
+          width: Math.max(12, selectionBBox.maxX - selectionBBox.minX),
+          height: Math.max(12, selectionBBox.maxY - selectionBBox.minY),
+        });
+        rectNode.scale({ x: 1, y: 1 });
+        rectNode.rotation(0);
+        tr.nodes([rectNode]);
+        tr.getLayer()?.batchDraw();
+      } else {
+        tr.nodes([]);
+        tr.getLayer()?.batchDraw();
+      }
+    }, [activeTool, selectionBBox, selectedIds]);
+
     const activeStrokesRef = useRef<Map<string, { data: ActiveStrokeRenderData; points: InkPoint[] }>>(
       new Map(),
     );
     const remoteCursorsRef = useRef<Map<string, RemoteCursor>>(new Map());
+    const lassoPtsRef = useRef<Point2D[]>([]);
     const overlayRafRef = useRef<number | null>(null);
 
     const activeStrokeIdRef = useRef<string | null>(null);
@@ -223,6 +354,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     );
     const erasedThisDragRef = useRef<Set<string>>(new Set());
     const isErasingRef = useRef(false);
+    const isLassoingRef = useRef(false);
     const lastAreaEraseMsRef = useRef(0);
 
     const drawOverlayNow = useCallback(() => {
@@ -240,12 +372,33 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      if (activeStrokesRef.current.size > 0 || remoteCursorsRef.current.size > 0) {
+      if (
+        activeStrokesRef.current.size > 0 ||
+        remoteCursorsRef.current.size > 0 ||
+        lassoPtsRef.current.length > 1
+      ) {
         ctx.save();
         ctx.translate(vp.x, vp.y);
         ctx.scale(vp.zoom, vp.zoom);
         for (const entry of activeStrokesRef.current.values()) {
           drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
+        }
+        if (lassoPtsRef.current.length > 1) {
+          const pts = lassoPtsRef.current;
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i += 1) {
+            ctx.lineTo(pts[i].x, pts[i].y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(37, 99, 235, 0.1)';
+          ctx.fill();
+          ctx.strokeStyle = '#2563eb';
+          ctx.lineWidth = 1.6 / Math.max(0.25, vp.zoom);
+          ctx.setLineDash([6 / Math.max(0.25, vp.zoom), 4 / Math.max(0.25, vp.zoom)]);
+          ctx.stroke();
+          ctx.restore();
         }
         for (const cursor of remoteCursorsRef.current.values()) {
           drawRemoteCursor2D(ctx, cursor, vp.zoom);
@@ -276,31 +429,23 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         appendRemotePoints(strokeId, points) {
           const entry = activeStrokesRef.current.get(strokeId);
           if (!entry) return;
-          for (const pt of points) {
-            entry.points.push(pt);
-          }
+          for (const pt of points) entry.points.push(pt);
           drawOverlayNow();
         },
         removeStrokeDeferred(strokeId) {
           requestAnimationFrame(() => {
-            if (activeStrokesRef.current.delete(strokeId)) {
-              drawOverlayNow();
-            }
+            if (activeStrokesRef.current.delete(strokeId)) drawOverlayNow();
           });
         },
         clearStrokeNow(strokeId) {
-          if (activeStrokesRef.current.delete(strokeId)) {
-            drawOverlayNow();
-          }
+          if (activeStrokesRef.current.delete(strokeId)) drawOverlayNow();
         },
         setRemoteCursor(cursor) {
           remoteCursorsRef.current.set(cursor.sessionId, cursor);
           scheduleOverlayDraw();
         },
         hideRemoteCursor(sessionId) {
-          if (remoteCursorsRef.current.delete(sessionId)) {
-            scheduleOverlayDraw();
-          }
+          if (remoteCursorsRef.current.delete(sessionId)) scheduleOverlayDraw();
         },
         clearAll() {
           activeStrokesRef.current.clear();
@@ -366,19 +511,35 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         const hits: string[] = [];
         for (const s of strokes) {
           if (erasedThisDragRef.current.has(s.id)) continue;
+          if (!editableLayerIds.has(s.layerId ?? layers[0]?.id ?? 'layer-notes')) continue;
           if (hitTestStroke(s, world.x, world.y, radius)) {
             erasedThisDragRef.current.add(s.id);
             hits.push(s.id);
           }
         }
-        if (hits.length > 0) {
-          onLocalErase(hits);
-        }
+        if (hits.length > 0) onLocalErase(hits);
       },
-      [activeTool, size, strokes, onLocalErase, onLocalEraseArea],
+      [activeTool, size, strokes, editableLayerIds, layers, onLocalErase, onLocalEraseArea],
     );
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      // Let Konva Transformer handle drag/resize/rotate when interacting directly with selection box
+      if (activeTool === 'lasso' && selectionBBox) {
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (rect) {
+          const w = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, viewport);
+          const pad = 28 / viewport.zoom;
+          if (
+            w.x >= selectionBBox.minX - pad &&
+            w.x <= selectionBBox.maxX + pad &&
+            w.y >= selectionBBox.minY - pad &&
+            w.y <= selectionBBox.maxY + pad
+          ) {
+            return;
+          }
+        }
+      }
+
       const rect = containerRef.current?.getBoundingClientRect();
       if (!rect) return;
       const sx = e.clientX - rect.left;
@@ -392,6 +553,25 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
 
       if (e.button !== 0 || activeTool === 'pointer') return;
 
+      const world = screenToWorld(sx, sy, viewport);
+
+      if (activeTool === 'text') {
+        if (!isActiveLayerEditable) return;
+        const hits = spatialIndex.queryPoint(world.x, world.y, 10 / viewport.zoom, editableLayerIds);
+        const hitText = hits.find((h) => h.kind === 'text');
+        const existing = hitText ? texts.find((t) => t.id === hitText.id) ?? null : null;
+        onRequestTextEdit(existing, world.x, world.y);
+        return;
+      }
+
+      if (activeTool === 'lasso') {
+        isLassoingRef.current = true;
+        lassoPtsRef.current = [{ x: world.x, y: world.y }];
+        drawOverlayNow();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+
       if (activeTool === 'eraser' || activeTool === 'area-eraser') {
         isErasingRef.current = true;
         erasedThisDragRef.current.clear();
@@ -401,7 +581,8 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         return;
       }
 
-      const world = screenToWorld(sx, sy, viewport);
+      if (!isActiveLayerEditable) return;
+
       const point: InkPoint = {
         x: world.x,
         y: world.y,
@@ -439,6 +620,13 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           x: panStateRef.current.vpX + (sx - panStateRef.current.startX),
           y: panStateRef.current.vpY + (sy - panStateRef.current.startY),
         });
+        return;
+      }
+
+      if (isLassoingRef.current) {
+        const w = screenToWorld(sx, sy, viewportRef.current);
+        lassoPtsRef.current.push(w);
+        scheduleOverlayDraw();
         return;
       }
 
@@ -480,6 +668,37 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         panStateRef.current = null;
         return;
       }
+      if (isLassoingRef.current) {
+        isLassoingRef.current = false;
+        const poly = lassoPtsRef.current;
+        lassoPtsRef.current = [];
+        drawOverlayNow();
+
+        if (poly.length <= 4) {
+          // Click selection via spatial index
+          const p = poly[0];
+          if (p) {
+            const hits = spatialIndex.queryPoint(p.x, p.y, 10 / viewport.zoom, editableLayerIds);
+            const hit = hits[hits.length - 1];
+            if (hit) {
+              if (e.shiftKey) {
+                const next = selectedIds.includes(hit.id)
+                  ? selectedIds.filter((id) => id !== hit.id)
+                  : [...selectedIds, hit.id];
+                onSelectionChange(next);
+              } else {
+                onSelectionChange([hit.id]);
+              }
+            } else if (!e.shiftKey) {
+              onSelectionChange([]);
+            }
+          }
+        } else {
+          const hits = spatialIndex.queryLasso(poly, editableLayerIds);
+          onSelectionChange(hits.map((h) => h.id));
+        }
+        return;
+      }
       if (isErasingRef.current) {
         isErasingRef.current = false;
         erasedThisDragRef.current.clear();
@@ -514,10 +733,20 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       batchRef.current = [];
       onLocalStrokeCommit(id, finalPts);
       requestAnimationFrame(() => {
-        if (activeStrokesRef.current.delete(id)) {
-          drawOverlayNow();
-        }
+        if (activeStrokesRef.current.delete(id)) drawOverlayNow();
       });
+    };
+
+    const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const w = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, viewport);
+      const hits = spatialIndex.queryPoint(w.x, w.y, 12 / viewport.zoom, editableLayerIds);
+      const hitText = hits.find((h) => h.kind === 'text');
+      if (hitText) {
+        const existing = texts.find((t) => t.id === hitText.id);
+        if (existing) onRequestTextEdit(existing, existing.x, existing.y);
+      }
     };
 
     const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -532,14 +761,62 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       }
     };
 
+    const commitTransformerChange = () => {
+      const node = selectionRectRef.current;
+      if (!node || !selectionBBox || selectedIds.length === 0) return;
+      const dx = node.x() - selectionBBox.minX;
+      const dy = node.y() - selectionBBox.minY;
+      const scaleX = node.scaleX();
+      const scaleY = node.scaleY();
+      const rotationDeg = node.rotation();
+      const tx: AffineTransform = {
+        dx,
+        dy,
+        scaleX: Math.max(0.1, scaleX),
+        scaleY: Math.max(0.1, scaleY),
+        rotationDeg,
+        anchorX: selectionBBox.minX,
+        anchorY: selectionBBox.minY,
+      };
+      node.scale({ x: 1, y: 1 });
+      node.rotation(0);
+      if (
+        Math.abs(dx) > 0.2 ||
+        Math.abs(dy) > 0.2 ||
+        Math.abs(scaleX - 1) > 0.01 ||
+        Math.abs(scaleY - 1) > 0.01 ||
+        Math.abs(rotationDeg) > 0.2
+      ) {
+        onTransformSelected(selectedIds, tx);
+      }
+    };
+
+    // Screen position for floating selection action bar
+    const selectionBarPos = useMemo(() => {
+      if (!selectionBBox) return null;
+      const screen = worldToScreen(
+        (selectionBBox.minX + selectionBBox.maxX) * 0.5,
+        selectionBBox.minY,
+        viewport,
+      );
+      return { x: screen.x, y: Math.max(66, screen.y - 44) };
+    }, [selectionBBox, viewport]);
+
     const cursorStyle =
       activeTool === 'pan'
         ? 'grab'
         : activeTool === 'eraser' || activeTool === 'area-eraser'
           ? 'cell'
-          : activeTool === 'pointer'
-            ? 'default'
-            : 'crosshair';
+          : activeTool === 'text'
+            ? 'text'
+            : activeTool === 'pointer' || activeTool === 'lasso'
+              ? 'default'
+              : 'crosshair';
+
+    // Expose selection bar position through data attr? Better: rendered by parent? No, we can emit cleanly via CSS var or simply let parent render it with fixed bottom/top bar (or pass coords!).
+    void selectionBarPos;
+
+    const fallbackLayerId = layers[0]?.id ?? 'layer-notes';
 
     return (
       <div
@@ -550,6 +827,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         onPointerMove={handlePointerMove}
         onPointerUp={endPointer}
         onPointerCancel={endPointer}
+        onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
       >
         <Stage
@@ -559,7 +837,6 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           y={viewport.y}
           scaleX={viewport.zoom}
           scaleY={viewport.zoom}
-          listening={false}
         >
           <Layer listening={false}>
             <BackgroundGrid
@@ -569,11 +846,73 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
               height={dims.height}
             />
           </Layer>
-          <Layer listening={false}>
-            {strokes.map((stroke) => (
-              <StrokeShape key={stroke.id} stroke={stroke} />
-            ))}
+
+          {/* Render visible layers in exact z-order: images below strokes & text per layer */}
+          {sortedLayers.map((layer) => {
+            if (!layer.visible) return null;
+            const layerImages = images.filter((img) => img.layerId === layer.id);
+            const layerStrokes = strokes.filter(
+              (s) => (s.layerId ?? fallbackLayerId) === layer.id,
+            );
+            const layerTexts = texts.filter((t) => t.layerId === layer.id);
+            return (
+              <Layer key={layer.id} listening={false}>
+                {layerImages.map((img) => (
+                  <CanvasImageItem key={img.id} image={img} />
+                ))}
+                {layerStrokes.map((s) => (
+                  <StrokeShape key={s.id} stroke={s} />
+                ))}
+                {layerTexts.map((t) => (
+                  <Text
+                    key={t.id}
+                    x={t.x}
+                    y={t.y}
+                    width={t.width}
+                    text={t.text}
+                    fontSize={t.fontSize}
+                    fill={t.color}
+                    rotation={t.rotation}
+                    fontFamily="'Segoe UI', system-ui, sans-serif"
+                    lineHeight={1.32}
+                    listening={false}
+                  />
+                ))}
+              </Layer>
+            );
+          })}
+
+          {/* Selection & Transform Layer (Konva Transformer: move, resize, rotate) */}
+          <Layer>
+            {activeTool === 'lasso' && selectionBBox && (
+              <>
+                <Rect
+                  ref={selectionRectRef}
+                  x={selectionBBox.minX}
+                  y={selectionBBox.minY}
+                  width={Math.max(12, selectionBBox.maxX - selectionBBox.minX)}
+                  height={Math.max(12, selectionBBox.maxY - selectionBBox.minY)}
+                  fill="rgba(37, 99, 235, 0.06)"
+                  stroke="#2563eb"
+                  strokeWidth={1.5 / viewport.zoom}
+                  dash={[6 / viewport.zoom, 4 / viewport.zoom]}
+                  draggable
+                  onDragEnd={commitTransformerChange}
+                  onTransformEnd={commitTransformerChange}
+                />
+                <Transformer
+                  ref={transformerRef}
+                  rotateEnabled
+                  keepRatio={false}
+                  borderStroke="#2563eb"
+                  anchorStroke="#2563eb"
+                  anchorFill="#ffffff"
+                  anchorSize={9}
+                />
+              </>
+            )}
           </Layer>
+
           <Layer listening={false}>
             {phoneFrames.map((frame) => (
               <Group key={frame.sessionId} listening={false}>
@@ -585,7 +924,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
                   stroke="#2563eb"
                   strokeWidth={1.5 / viewport.zoom}
                   dash={[8 / viewport.zoom, 6 / viewport.zoom]}
-                  fill="rgba(37, 99, 235, 0.03)"
+                  fill="rgba(37, 99, 235, 0.02)"
                   cornerRadius={6 / viewport.zoom}
                 />
                 <Text

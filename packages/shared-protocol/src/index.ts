@@ -5,3 +5,5 @@ export * from './stroke.js';
 export * from './document.js';
 export * from './batching.js';
 export * from './areaErase.js';
+export * from './objectTransform.js';
+export * from './spatial.js';

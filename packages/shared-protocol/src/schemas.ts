@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1 as const;
+export const DOCUMENT_SCHEMA_VERSION = 2 as const;
+export const DEFAULT_LAYER_ID = 'layer-notes' as const;
 export const MAX_APPEND_BATCH_SIZE = 128;
 export const DEFAULT_WORLD_FRAME = { width: 1280, height: 720 } as const;
 
@@ -13,6 +15,8 @@ export const ActiveToolSchema = z.enum([
   'highlighter',
   'eraser',
   'area-eraser',
+  'lasso',
+  'text',
   'pointer',
   'pan',
 ]);
@@ -30,9 +34,6 @@ export type ClientRole = z.infer<typeof ClientRoleSchema>;
 export const SaveStatusSchema = z.enum(['saved', 'saving', 'recovered', 'error']);
 export type SaveStatus = z.infer<typeof SaveStatusSchema>;
 
-/**
- * World-space ink point.
- */
 export const InkPointSchema = z.object({
   x: z.number().finite(),
   y: z.number().finite(),
@@ -51,6 +52,15 @@ export const CompactPointSchema = z.union([
   ]),
 ]);
 
+export const LayerSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().trim().min(1).max(64),
+  visible: z.boolean(),
+  locked: z.boolean(),
+  order: z.number().int().nonnegative(),
+});
+export type LayerRecord = z.infer<typeof LayerSchema>;
+
 export const StrokeSchema = z.object({
   id: z.string().uuid(),
   tool: ToolSchema,
@@ -63,8 +73,51 @@ export const StrokeSchema = z.object({
   authorSessionId: z.string().min(1),
   createdAtMs: z.number().finite(),
   committed: z.boolean(),
+  layerId: z.string().min(1).optional(),
 });
 export type StrokeRecord = z.infer<typeof StrokeSchema>;
+
+export const TextObjectSchema = z.object({
+  id: z.string().uuid(),
+  kind: z.literal('text'),
+  text: z.string().max(4000),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().positive().max(4000),
+  fontSize: z.number().finite().min(8).max(160),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
+  rotation: z.number().finite().default(0),
+  layerId: z.string().min(1),
+  createdAtMs: z.number().finite(),
+});
+export type TextObject = z.infer<typeof TextObjectSchema>;
+
+export const ImageObjectSchema = z.object({
+  id: z.string().uuid(),
+  kind: z.literal('image'),
+  assetId: z.string().min(1),
+  notebookId: z.string().min(1),
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().positive().max(12000),
+  height: z.number().finite().positive().max(12000),
+  rotation: z.number().finite().default(0),
+  layerId: z.string().min(1),
+  createdAtMs: z.number().finite(),
+});
+export type ImageObject = z.infer<typeof ImageObjectSchema>;
+
+export const AffineTransformSchema = z.object({
+  dx: z.number().finite(),
+  dy: z.number().finite(),
+  scaleX: z.number().finite().positive().max(20),
+  scaleY: z.number().finite().positive().max(20),
+  rotationDeg: z.number().finite(),
+  anchorX: z.number().finite(),
+  anchorY: z.number().finite(),
+});
+export type AffineTransform = z.infer<typeof AffineTransformSchema>;
 
 export const ViewportSchema = z.object({
   x: z.number().finite(),
@@ -95,9 +148,14 @@ export const RemoteCursorSchema = z.object({
 export type RemoteCursor = z.infer<typeof RemoteCursorSchema>;
 
 export const DocumentSnapshotSchema = z.object({
+  schemaVersion: z.number().int().positive().optional(),
   revision: z.number().int().nonnegative(),
   background: BackgroundSchema,
   strokes: z.array(StrokeSchema),
+  texts: z.array(TextObjectSchema).optional(),
+  images: z.array(ImageObjectSchema).optional(),
+  layers: z.array(LayerSchema).optional(),
+  activeLayerId: z.string().min(1).optional(),
   canUndo: z.boolean(),
   canRedo: z.boolean(),
 });
@@ -162,6 +220,7 @@ export const StrokeStartSchema = z.object({
   size: z.number().finite().positive().max(120),
   opacity: z.number().finite().min(0.05).max(1),
   point: InkPointSchema,
+  layerId: z.string().min(1).optional(),
 });
 
 export const StrokeAppendSchema = z.object({
@@ -192,6 +251,65 @@ export const ObjectEraseAreaSchema = z.object({
   cx: z.number().finite(),
   cy: z.number().finite(),
   radius: z.number().finite().positive().max(200),
+});
+
+export const ObjectTransformSchema = z.object({
+  type: z.literal('object:transform'),
+  ...OperationEnvelope,
+  ids: z.array(z.string().uuid()).min(1).max(1000),
+  transform: AffineTransformSchema,
+});
+
+export const ObjectDeleteSchema = z.object({
+  type: z.literal('object:delete'),
+  ...OperationEnvelope,
+  ids: z.array(z.string().uuid()).min(1).max(1000),
+});
+
+export const ObjectDuplicateSchema = z.object({
+  type: z.literal('object:duplicate'),
+  ...OperationEnvelope,
+  ids: z.array(z.string().uuid()).min(1).max(500),
+  offsetX: z.number().finite(),
+  offsetY: z.number().finite(),
+});
+
+export const TextUpsertSchema = z.object({
+  type: z.literal('text:upsert'),
+  ...OperationEnvelope,
+  text: TextObjectSchema,
+});
+
+export const ImageAddSchema = z.object({
+  type: z.literal('image:add'),
+  ...OperationEnvelope,
+  image: ImageObjectSchema,
+});
+
+export const LayerCreateSchema = z.object({
+  type: z.literal('layer:create'),
+  ...OperationEnvelope,
+  name: z.string().trim().min(1).max(64),
+});
+
+export const LayerUpdateSchema = z.object({
+  type: z.literal('layer:update'),
+  ...OperationEnvelope,
+  layerId: z.string().min(1),
+  name: z.string().trim().min(1).max(64).optional(),
+  visible: z.boolean().optional(),
+  locked: z.boolean().optional(),
+});
+
+export const LayerReorderSchema = z.object({
+  type: z.literal('layer:reorder'),
+  ...OperationEnvelope,
+  orderedIds: z.array(z.string().min(1)).min(1),
+});
+
+export const LayerSetActiveSchema = z.object({
+  type: z.literal('layer:set-active'),
+  layerId: z.string().min(1),
 });
 
 export const HistoryUndoSchema = z.object({
@@ -281,6 +399,15 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   StrokeCommitSchema,
   ObjectEraseSchema,
   ObjectEraseAreaSchema,
+  ObjectTransformSchema,
+  ObjectDeleteSchema,
+  ObjectDuplicateSchema,
+  TextUpsertSchema,
+  ImageAddSchema,
+  LayerCreateSchema,
+  LayerUpdateSchema,
+  LayerReorderSchema,
+  LayerSetActiveSchema,
   HistoryUndoSchema,
   HistoryRedoSchema,
   CanvasBackgroundSchema,
@@ -393,6 +520,13 @@ export const ServerObjectEraseAreaAppliedSchema = z.object({
   addedStrokes: z.array(StrokeSchema),
   ...ServerMeta,
 });
+export const ServerObjectDuplicateAppliedSchema = z.object({
+  type: z.literal('object:duplicate-applied'),
+  operationId: z.string().uuid(),
+  newIds: z.array(z.string().uuid()),
+  snapshot: DocumentSnapshotSchema,
+  serverTimeMs: z.number().finite(),
+});
 export const ServerHistoryUndoSchema = HistoryUndoSchema.extend(ServerMeta);
 export const ServerHistoryRedoSchema = HistoryRedoSchema.extend(ServerMeta);
 export const ServerCanvasBackgroundSchema = CanvasBackgroundSchema.extend(ServerMeta);
@@ -446,6 +580,7 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
   ServerStrokeCommitSchema,
   ServerObjectEraseSchema,
   ServerObjectEraseAreaAppliedSchema,
+  ServerObjectDuplicateAppliedSchema,
   ServerHistoryUndoSchema,
   ServerHistoryRedoSchema,
   ServerCanvasBackgroundSchema,
@@ -487,10 +622,6 @@ export function parseServerMessage(raw: unknown): ServerMessage | null {
   return msg;
 }
 
-/**
- * Generates an RFC 4122 v4 UUID safely in both secure contexts (HTTPS/localhost)
- * and non-secure plain-HTTP LAN origins on Android Chrome where crypto.randomUUID is undefined.
- */
 export function createOperationId(): string {
   const g = globalThis as typeof globalThis & {
     crypto?: {

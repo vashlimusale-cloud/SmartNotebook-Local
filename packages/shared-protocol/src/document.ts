@@ -1,16 +1,23 @@
-import type {
-  CanvasBackground,
-  ClientRole,
-  DocumentSnapshot,
-  DrawingTool,
-  InkPoint,
-  InkStyle,
-  StrokeRecord,
+import { splitStrokeByCircle } from './areaErase.js';
+import {
+  createOperationId,
+  type CanvasBackground,
+  type ClientRole,
+  type DocumentSnapshot,
+  type DrawingTool,
+  type InkPoint,
+  type InkStyle,
+  type StrokeRecord,
 } from './schemas.js';
 
 export type HistoryEntry =
   | { kind: 'add'; stroke: StrokeRecord }
   | { kind: 'erase'; strokes: Array<{ index: number; stroke: StrokeRecord }> }
+  | {
+      kind: 'area-erase';
+      removed: Array<{ index: number; stroke: StrokeRecord }>;
+      added: StrokeRecord[];
+    }
   | { kind: 'background'; from: CanvasBackground; to: CanvasBackground };
 
 export interface SerializedNotebookState {
@@ -21,7 +28,12 @@ export interface SerializedNotebookState {
   redoStack: HistoryEntry[];
 }
 
-const MAX_HISTORY_ENTRIES = 200;
+export interface AreaEraseResult {
+  removedStrokeIds: string[];
+  addedStrokes: StrokeRecord[];
+}
+
+const MAX_HISTORY_ENTRIES = 250;
 
 function cloneStroke(stroke: StrokeRecord): StrokeRecord {
   return {
@@ -31,9 +43,9 @@ function cloneStroke(stroke: StrokeRecord): StrokeRecord {
 }
 
 /**
- * Authoritative document model for Phase 0.
- * Maintains committed strokes, live in-progress strokes, background mode,
- * and deterministic undo/redo stacks.
+ * Authoritative document model (Phase 1).
+ * Maintains committed strokes, active strokes, background mode,
+ * and deterministic semantic undo/redo stacks (including area-erase splits).
  */
 export class NotebookDocument {
   public revision = 0;
@@ -116,7 +128,6 @@ export class NotebookDocument {
       }
     }
 
-    // Also allow cancelling an active stroke if requested
     for (const id of targetSet) {
       this.activeStrokes.delete(id);
     }
@@ -128,6 +139,61 @@ export class NotebookDocument {
     this.redoStack.length = 0;
     this.revision += 1;
     return removed.map((r) => r.stroke);
+  }
+
+  /**
+   * Splits or deletes any committed stroke intersecting the circular area eraser.
+   * Recorded as a single atomic history entry so one Undo restores the exact originals.
+   */
+  eraseArea(
+    cx: number,
+    cy: number,
+    radius: number,
+    createId: () => string = createOperationId,
+  ): AreaEraseResult {
+    const removed: Array<{ index: number; stroke: StrokeRecord }> = [];
+    const added: StrokeRecord[] = [];
+    const nextStrokes: StrokeRecord[] = [];
+
+    for (let i = 0; i < this.strokes.length; i += 1) {
+      const s = this.strokes[i];
+      const res = splitStrokeByCircle(s, cx, cy, radius, createId);
+      if (!res.changed) {
+        nextStrokes.push(s);
+      } else {
+        removed.push({ index: i, stroke: cloneStroke(s) });
+        for (const piece of res.pieces) {
+          const cloned = cloneStroke(piece);
+          added.push(cloned);
+          nextStrokes.push(cloned);
+        }
+      }
+    }
+
+    if (removed.length === 0) {
+      return { removedStrokeIds: [], addedStrokes: [] };
+    }
+
+    this.strokes = nextStrokes;
+    this.pushUndo({ kind: 'area-erase', removed, added: added.map(cloneStroke) });
+    this.redoStack.length = 0;
+    this.revision += 1;
+    return {
+      removedStrokeIds: removed.map((r) => r.stroke.id),
+      addedStrokes: added,
+    };
+  }
+
+  /**
+   * Applies an authoritative area-erase delta received from the host server.
+   */
+  applyAreaEraseDelta(removedStrokeIds: readonly string[], addedStrokes: readonly StrokeRecord[]): void {
+    const removedSet = new Set(removedStrokeIds);
+    this.strokes = this.strokes.filter((s) => !removedSet.has(s.id));
+    for (const piece of addedStrokes) {
+      this.strokes.push(cloneStroke(piece));
+    }
+    this.revision += 1;
   }
 
   setBackground(background: CanvasBackground): boolean {
@@ -152,6 +218,14 @@ export class NotebookDocument {
         const idx = Math.min(item.index, this.strokes.length);
         this.strokes.splice(idx, 0, cloneStroke(item.stroke));
       }
+    } else if (entry.kind === 'area-erase') {
+      const addedIds = new Set(entry.added.map((s) => s.id));
+      this.strokes = this.strokes.filter((s) => !addedIds.has(s.id));
+      const sorted = [...entry.removed].sort((a, b) => a.index - b.index);
+      for (const item of sorted) {
+        const idx = Math.min(item.index, this.strokes.length);
+        this.strokes.splice(idx, 0, cloneStroke(item.stroke));
+      }
     } else if (entry.kind === 'background') {
       this.background = entry.from;
     }
@@ -172,6 +246,12 @@ export class NotebookDocument {
     } else if (entry.kind === 'erase') {
       const ids = new Set(entry.strokes.map((s) => s.stroke.id));
       this.strokes = this.strokes.filter((s) => !ids.has(s.id));
+    } else if (entry.kind === 'area-erase') {
+      const removedIds = new Set(entry.removed.map((r) => r.stroke.id));
+      this.strokes = this.strokes.filter((s) => !removedIds.has(s.id));
+      for (const piece of entry.added) {
+        this.strokes.push(cloneStroke(piece));
+      }
     } else if (entry.kind === 'background') {
       this.background = entry.to;
     }
@@ -179,6 +259,10 @@ export class NotebookDocument {
     this.undoStack.push(entry);
     this.revision += 1;
     return true;
+  }
+
+  getCommittedCount(): number {
+    return this.strokes.length;
   }
 
   getAllStrokes(): StrokeRecord[] {

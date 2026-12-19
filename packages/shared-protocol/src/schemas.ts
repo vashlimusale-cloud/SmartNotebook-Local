@@ -4,10 +4,18 @@ export const PROTOCOL_VERSION = 1 as const;
 export const MAX_APPEND_BATCH_SIZE = 128;
 export const DEFAULT_WORLD_FRAME = { width: 1280, height: 720 } as const;
 
-export const ToolSchema = z.enum(['pen', 'highlighter']);
+export const ToolSchema = z.enum(['pen', 'pencil', 'highlighter']);
 export type DrawingTool = z.infer<typeof ToolSchema>;
 
-export const ActiveToolSchema = z.enum(['pen', 'highlighter', 'eraser', 'pan']);
+export const ActiveToolSchema = z.enum([
+  'pen',
+  'pencil',
+  'highlighter',
+  'eraser',
+  'area-eraser',
+  'pointer',
+  'pan',
+]);
 export type ActiveTool = z.infer<typeof ActiveToolSchema>;
 
 export const InkStyleSchema = z.enum(['crisp', 'smooth']);
@@ -19,11 +27,11 @@ export type CanvasBackground = z.infer<typeof BackgroundSchema>;
 export const ClientRoleSchema = z.enum(['desktop', 'phone']);
 export type ClientRole = z.infer<typeof ClientRoleSchema>;
 
+export const SaveStatusSchema = z.enum(['saved', 'saving', 'recovered', 'error']);
+export type SaveStatus = z.infer<typeof SaveStatusSchema>;
+
 /**
  * World-space ink point.
- * x, y: world coordinates (floats)
- * p: normalized pressure [0..1]
- * t: timestamp offset or epoch ms (finite number)
  */
 export const InkPointSchema = z.object({
   x: z.number().finite(),
@@ -75,6 +83,17 @@ export const PhoneFrameSchema = z.object({
 });
 export type PhoneFrame = z.infer<typeof PhoneFrameSchema>;
 
+export const RemoteCursorSchema = z.object({
+  sessionId: z.string().min(1),
+  deviceLabel: z.string().min(1),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  tool: ActiveToolSchema,
+  color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
+  size: z.number().finite().positive().max(160),
+});
+export type RemoteCursor = z.infer<typeof RemoteCursorSchema>;
+
 export const DocumentSnapshotSchema = z.object({
   revision: z.number().int().nonnegative(),
   background: BackgroundSchema,
@@ -83,6 +102,37 @@ export const DocumentSnapshotSchema = z.object({
   canRedo: z.boolean(),
 });
 export type DocumentSnapshot = z.infer<typeof DocumentSnapshotSchema>;
+
+export const NotebookSummarySchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1).max(120),
+  createdAtMs: z.number().finite(),
+  updatedAtMs: z.number().finite(),
+  lastOpenedAtMs: z.number().finite(),
+  revision: z.number().int().nonnegative(),
+  strokeCount: z.number().int().nonnegative(),
+  isActive: z.boolean(),
+});
+export type NotebookSummary = z.infer<typeof NotebookSummarySchema>;
+
+export const NotebookStatusInfoSchema = z.object({
+  activeNotebook: NotebookSummarySchema,
+  notebooks: z.array(NotebookSummarySchema),
+  saveStatus: SaveStatusSchema,
+  recoveredFromCrash: z.boolean(),
+  lastSavedAtMs: z.number().finite().nullable(),
+  lastError: z.string().nullable(),
+});
+export type NotebookStatusInfo = z.infer<typeof NotebookStatusInfoSchema>;
+
+export const PairingRequestInfoSchema = z.object({
+  requestId: z.string().min(1),
+  deviceId: z.string().min(1),
+  deviceLabel: z.string().min(1),
+  remoteIp: z.string(),
+  requestedAtMs: z.number().finite(),
+});
+export type PairingRequestInfo = z.infer<typeof PairingRequestInfoSchema>;
 
 const OperationEnvelope = {
   operationId: z.string().uuid(),
@@ -95,6 +145,7 @@ export const SessionHelloSchema = z.object({
   type: z.literal('session:hello'),
   protocolVersion: z.literal(PROTOCOL_VERSION),
   role: ClientRoleSchema,
+  deviceId: z.string().min(4).max(80).optional(),
   deviceLabel: z.string().trim().min(1).max(64),
   pairingToken: z.string().min(8).max(128).optional(),
   sessionToken: z.string().min(8).max(128).optional(),
@@ -135,6 +186,14 @@ export const ObjectEraseSchema = z.object({
   strokeIds: z.array(z.string().uuid()).min(1).max(500),
 });
 
+export const ObjectEraseAreaSchema = z.object({
+  type: z.literal('object:erase-area'),
+  ...OperationEnvelope,
+  cx: z.number().finite(),
+  cy: z.number().finite(),
+  radius: z.number().finite().positive().max(200),
+});
+
 export const HistoryUndoSchema = z.object({
   type: z.literal('history:undo'),
   ...OperationEnvelope,
@@ -161,6 +220,19 @@ export const ViewportUpdateSchema = z.object({
   }),
 });
 
+export const CursorMoveSchema = z.object({
+  type: z.literal('cursor:move'),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  tool: ActiveToolSchema,
+  color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
+  size: z.number().finite().positive().max(160),
+});
+
+export const CursorHideSchema = z.object({
+  type: z.literal('cursor:hide'),
+});
+
 export const PingSchema = z.object({
   type: z.literal('ping'),
   pingId: z.string().min(1).max(64),
@@ -179,19 +251,49 @@ export const PairingRegenerateSchema = z.object({
   selectedIp: z.string().min(7).max(45).optional(),
 });
 
+export const PairingDecisionSchema = z.object({
+  type: z.literal('pairing:decision'),
+  requestId: z.string().min(1),
+  approved: z.boolean(),
+  remember: z.boolean(),
+});
+
+export const NotebookCreateSchema = z.object({
+  type: z.literal('notebook:create'),
+  title: z.string().trim().min(1).max(120),
+});
+
+export const NotebookOpenSchema = z.object({
+  type: z.literal('notebook:open'),
+  notebookId: z.string().min(1),
+});
+
+export const NotebookRenameSchema = z.object({
+  type: z.literal('notebook:rename'),
+  notebookId: z.string().min(1),
+  title: z.string().trim().min(1).max(120),
+});
+
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   SessionHelloSchema,
   StrokeStartSchema,
   StrokeAppendSchema,
   StrokeCommitSchema,
   ObjectEraseSchema,
+  ObjectEraseAreaSchema,
   HistoryUndoSchema,
   HistoryRedoSchema,
   CanvasBackgroundSchema,
   ViewportUpdateSchema,
+  CursorMoveSchema,
+  CursorHideSchema,
   PingSchema,
   PongSchema,
   PairingRegenerateSchema,
+  PairingDecisionSchema,
+  NotebookCreateSchema,
+  NotebookOpenSchema,
+  NotebookRenameSchema,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
 
@@ -228,8 +330,10 @@ export const PairingInfoSchema = z.object({
       deviceLabel: z.string(),
       connectedAtMs: z.number().finite(),
       rttMs: z.number().finite().nullable(),
+      remembered: z.boolean().optional(),
     }),
   ),
+  pendingRequests: z.array(PairingRequestInfoSchema).optional(),
 });
 export type PairingInfo = z.infer<typeof PairingInfoSchema>;
 
@@ -243,11 +347,28 @@ export const SessionWelcomeSchema = z.object({
   nextSequence: z.number().int().nonnegative(),
   snapshot: DocumentSnapshotSchema,
   pairing: PairingInfoSchema.optional(),
+  notebook: NotebookStatusInfoSchema.optional(),
+});
+
+export const PairingPendingSchema = z.object({
+  type: z.literal('pairing:pending'),
+  requestId: z.string().min(1),
+  message: z.string(),
+});
+
+export const PairingRequestSchema = z.object({
+  type: z.literal('pairing:request'),
+  request: PairingRequestInfoSchema,
 });
 
 export const PairingStatusSchema = z.object({
   type: z.literal('pairing:status'),
   pairing: PairingInfoSchema,
+});
+
+export const NotebookStatusSchema = z.object({
+  type: z.literal('notebook:status'),
+  notebook: NotebookStatusInfoSchema,
 });
 
 const ServerMeta = {
@@ -262,6 +383,16 @@ export const ServerStrokeStartSchema = StrokeStartSchema.extend(ServerMeta);
 export const ServerStrokeAppendSchema = StrokeAppendSchema.extend(ServerMeta);
 export const ServerStrokeCommitSchema = StrokeCommitSchema.extend(ServerMeta);
 export const ServerObjectEraseSchema = ObjectEraseSchema.extend(ServerMeta);
+export const ServerObjectEraseAreaAppliedSchema = z.object({
+  type: z.literal('object:erase-area-applied'),
+  operationId: z.string().uuid(),
+  sequence: z.number().int().nonnegative(),
+  sentAtMs: z.number().finite(),
+  clockOffsetMs: z.number().finite().optional(),
+  removedStrokeIds: z.array(z.string().uuid()),
+  addedStrokes: z.array(StrokeSchema),
+  ...ServerMeta,
+});
 export const ServerHistoryUndoSchema = HistoryUndoSchema.extend(ServerMeta);
 export const ServerHistoryRedoSchema = HistoryRedoSchema.extend(ServerMeta);
 export const ServerCanvasBackgroundSchema = CanvasBackgroundSchema.extend(ServerMeta);
@@ -277,6 +408,16 @@ export const ServerViewportUpdateSchema = z.object({
   frame: PhoneFrameSchema,
 });
 
+export const ServerCursorMoveSchema = z.object({
+  type: z.literal('cursor:move'),
+  cursor: RemoteCursorSchema,
+});
+
+export const ServerCursorHideSchema = z.object({
+  type: z.literal('cursor:hide'),
+  sessionId: z.string().min(1),
+});
+
 export const ServerErrorSchema = z.object({
   type: z.literal('error'),
   code: z.enum([
@@ -284,8 +425,10 @@ export const ServerErrorSchema = z.object({
     'UNAUTHORIZED',
     'TOKEN_EXPIRED',
     'TOKEN_INVALID',
+    'PAIRING_REJECTED',
     'FORBIDDEN',
     'STROKE_NOT_FOUND',
+    'NOTEBOOK_NOT_FOUND',
     'INTERNAL_ERROR',
   ]),
   message: z.string(),
@@ -294,16 +437,22 @@ export const ServerErrorSchema = z.object({
 
 export const ServerMessageSchema = z.discriminatedUnion('type', [
   SessionWelcomeSchema,
+  PairingPendingSchema,
+  PairingRequestSchema,
   PairingStatusSchema,
+  NotebookStatusSchema,
   ServerStrokeStartSchema,
   ServerStrokeAppendSchema,
   ServerStrokeCommitSchema,
   ServerObjectEraseSchema,
+  ServerObjectEraseAreaAppliedSchema,
   ServerHistoryUndoSchema,
   ServerHistoryRedoSchema,
   ServerCanvasBackgroundSchema,
   HistorySyncSchema,
   ServerViewportUpdateSchema,
+  ServerCursorMoveSchema,
+  ServerCursorHideSchema,
   AckMessageSchema,
   PongSchema,
   ServerErrorSchema,

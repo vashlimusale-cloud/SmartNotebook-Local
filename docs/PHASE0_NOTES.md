@@ -76,3 +76,17 @@ To avoid false negative/huge latency numbers caused by clock skew between the An
 2. On `pong`, the client estimates `rttMs = (t3 - t0)` and `clockOffsetMs = serverTimeMs - (t0 + t3) / 2` (using a lowest-RTT rolling window).
 3. Each stroke event carries `sentAtMs` (phone clock), `phoneOffsetMs` (phone's estimated offset vs. server), `serverReceivedAtMs`, and `serverSentAtMs`.
 4. The desktop HUD computes **Estimated End-to-End Stroke-to-Display Latency** = `(desktopNowMs + desktopOffsetMs) - (sentAtMs + phoneOffsetMs)` inside `requestAnimationFrame` right after Konva paints, alongside raw **Server→Desktop Render Latency** and **Host RTT**, so real p50/p95 numbers are transparent and accurate.
+
+## Phase 0.5 — Ink Accuracy & Latency Optimization (`v0.0.1-phase0-perf`)
+Root causes identified from real-device testing on Android phone + Windows laptop over mobile hotspot:
+1. **Per-packet React/Konva full-layer re-renders:** Phase 0 called `setStrokes()` and re-ran `perfect-freehand` on every `stroke:append`.
+   - **Fix:** Added a dedicated DPR-scaled **HTML5 2D `<canvas>` active-ink overlay** on both `apps/phone` and `apps/desktop`, driven by imperative refs (zero React `setState` or Konva reconciliation during `stroke:start` / `stroke:append`). Strokes only commit to Konva on `stroke:commit`, clearing the overlay on the next `requestAnimationFrame` for zero flicker.
+2. **TCP buffering & WebSocket compression on mobile hotspot:** Nagle's algorithm + delayed ACK and default `perMessageDeflate` can buffer small stroke packets for 40–200 ms.
+   - **Fix:** Set `socket.setNoDelay(true)` on every incoming HTTP/WebSocket TCP socket and `perMessageDeflate: false` on `WebSocketServer`.
+3. **Dropped intermediate stylus/touch samples & corner distortion:**
+   - Android Chrome can expose `getCoalescedEvents()` returning `[]` on certain events, and the original `pointerup` handler didn't capture the final lift coordinate.
+   - **Fix:** Added `extractCoalescedSamples()` (safe fallback when `getCoalescedEvents()` returns `[]`), added `pointerrawupdate` listener with exact timestamp+coordinate dedup (`isDuplicateSample`, zero distance filtering), and captured the final `pointerup` point on both devices.
+   - Tuned `perfect-freehand` to a **`crisp` default preset** (`streamline: 0.06`, `smoothing: 0.16`, `thinning: 0.34`, `simulatePressure: false`) to preserve fast curves and sharp corners, with a quick `Crisp` / `Smooth` toggle in both desktop and phone toolbars.
+4. **Verbose JSON & slow flush cadence:**
+   - Added compact numeric tuple encoding (`pts: [x, y, p, t?]` via `packPoints`/`unpackPoints`, ~55% smaller JSON) and a tight `requestAnimationFrame` / 8–10 ms flush cadence.
+   - Upgraded the desktop **Latency HUD** to display **Host RTT**, **Points/sec**, **E2E p50/p95**, **Active Render (avg & p95 ms)**, **Srv→Disp p50**, and **Canvas FPS** side-by-side.

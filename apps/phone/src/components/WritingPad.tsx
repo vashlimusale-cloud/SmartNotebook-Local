@@ -1,23 +1,44 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Group, Layer, Line, Stage } from 'react-konva';
 import {
   buildStrokeOutline,
+  drawActiveStroke2D,
+  extractCoalescedSamples,
   getVisibleWorldRect,
   hitTestStroke,
+  isDuplicateSample,
   screenToWorld,
   zoomAroundScreenPoint,
+  type ActiveStrokeRenderData,
   type ActiveTool,
   type CanvasBackground,
   type DrawingTool,
   type InkPoint,
+  type InkStyle,
   type StrokeRecord,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
 
 const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord }) {
   const points = useMemo(
-    () => buildStrokeOutline(stroke.points, stroke.tool, stroke.size, stroke.committed),
-    [stroke.points, stroke.tool, stroke.size, stroke.committed],
+    () =>
+      buildStrokeOutline(
+        stroke.points,
+        stroke.tool,
+        stroke.size,
+        stroke.committed,
+        stroke.style ?? 'crisp',
+      ),
+    [stroke.points, stroke.tool, stroke.size, stroke.committed, stroke.style],
   );
   if (points.length < 4) return null;
   return (
@@ -107,6 +128,14 @@ const BackgroundGrid = memo(function BackgroundGrid({
   );
 });
 
+export interface PadActiveInkHandle {
+  startRemoteStroke: (strokeId: string, stroke: ActiveStrokeRenderData) => void;
+  appendRemotePoints: (strokeId: string, points: readonly InkPoint[]) => void;
+  removeStrokeDeferred: (strokeId: string) => void;
+  clearStrokeNow: (strokeId: string) => void;
+  clearAll: () => void;
+}
+
 export interface WritingPadProps {
   strokes: StrokeRecord[];
   background: CanvasBackground;
@@ -114,9 +143,16 @@ export interface WritingPadProps {
   onViewportChange: (vp: ViewportState) => void;
   onVisibleRectChange: (rect: { x: number; y: number; width: number; height: number }) => void;
   activeTool: ActiveTool;
+  inkStyle: InkStyle;
   color: string;
   size: number;
-  onStrokeStart: (tool: DrawingTool, color: string, size: number, point: InkPoint) => string;
+  onStrokeStart: (
+    tool: DrawingTool,
+    style: InkStyle,
+    color: string,
+    size: number,
+    point: InkPoint,
+  ) => string;
   onStrokeAppend: (strokeId: string, points: InkPoint[]) => void;
   onStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
   onErase: (strokeIds: string[]) => void;
@@ -127,22 +163,38 @@ interface PointerPos {
   y: number;
 }
 
-export function WritingPad({
-  strokes,
-  background,
-  viewport,
-  onViewportChange,
-  onVisibleRectChange,
-  activeTool,
-  color,
-  size,
-  onStrokeStart,
-  onStrokeAppend,
-  onStrokeCommit,
-  onErase,
-}: WritingPadProps) {
+export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(function WritingPad(
+  {
+    strokes,
+    background,
+    viewport,
+    onViewportChange,
+    onVisibleRectChange,
+    activeTool,
+    inkStyle,
+    color,
+    size,
+    onStrokeStart,
+    onStrokeAppend,
+    onStrokeCommit,
+    onErase,
+  },
+  ref,
+) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const [dims, setDims] = useState({ width: window.innerWidth, height: window.innerHeight - 64 });
+
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const dimsRef = useRef(dims);
+  dimsRef.current = dims;
+
+  // All active strokes render on dedicated 2D overlay canvas — zero React/Konva overhead per point
+  const activeStrokesRef = useRef<Map<string, { data: ActiveStrokeRenderData; points: InkPoint[] }>>(
+    new Map(),
+  );
+  const overlayRafRef = useRef<number | null>(null);
 
   const pointersRef = useRef<Map<number, PointerPos>>(new Map());
   const pinchRef = useRef<{
@@ -153,11 +205,82 @@ export function WritingPad({
   } | null>(null);
   const activeStrokeIdRef = useRef<string | null>(null);
   const drawingPointerIdRef = useRef<number | null>(null);
+  const lastSampleRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const batchRef = useRef<InkPoint[]>([]);
-  const flushTimerRef = useRef<number | null>(null);
+  const flushRafRef = useRef<number | null>(null);
+  const lastFlushMsRef = useRef<number>(0);
+  const flushFallbackTimerRef = useRef<number | null>(null);
   const panStartRef = useRef<{ sx: number; sy: number; vpX: number; vpY: number } | null>(null);
   const erasedRef = useRef<Set<string>>(new Set());
   const isErasingRef = useRef(false);
+
+  const drawOverlayNow = useCallback(() => {
+    overlayRafRef.current = null;
+    const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const { width, height } = dimsRef.current;
+    const vp = viewportRef.current;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    if (activeStrokesRef.current.size > 0) {
+      ctx.save();
+      ctx.translate(vp.x, vp.y);
+      ctx.scale(vp.zoom, vp.zoom);
+      for (const entry of activeStrokesRef.current.values()) {
+        drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
+      }
+      ctx.restore();
+    }
+  }, []);
+
+  const scheduleOverlayDraw = useCallback(() => {
+    if (overlayRafRef.current !== null) return;
+    overlayRafRef.current = requestAnimationFrame(drawOverlayNow);
+  }, [drawOverlayNow]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      startRemoteStroke(strokeId, stroke) {
+        activeStrokesRef.current.set(strokeId, {
+          data: stroke,
+          points: stroke.points.map((p) => ({ ...p })),
+        });
+        drawOverlayNow();
+      },
+      appendRemotePoints(strokeId, points) {
+        const entry = activeStrokesRef.current.get(strokeId);
+        if (!entry) return;
+        for (const pt of points) entry.points.push(pt);
+        drawOverlayNow();
+      },
+      removeStrokeDeferred(strokeId) {
+        requestAnimationFrame(() => {
+          if (activeStrokesRef.current.delete(strokeId)) {
+            drawOverlayNow();
+          }
+        });
+      },
+      clearStrokeNow(strokeId) {
+        if (activeStrokesRef.current.delete(strokeId)) {
+          drawOverlayNow();
+        }
+      },
+      clearAll() {
+        if (activeStrokesRef.current.size > 0) {
+          activeStrokesRef.current.clear();
+          drawOverlayNow();
+        }
+      },
+    }),
+    [drawOverlayNow],
+  );
 
   useEffect(() => {
     const el = containerRef.current;
@@ -175,34 +298,113 @@ export function WritingPad({
   }, []);
 
   useEffect(() => {
+    const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.max(1, Math.floor(dims.width * dpr));
+    const targetH = Math.max(1, Math.floor(dims.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    drawOverlayNow();
+  }, [dims, viewport, drawOverlayNow]);
+
+  useEffect(() => {
     onVisibleRectChange(getVisibleWorldRect(viewport, dims.width, dims.height));
   }, [viewport, dims.width, dims.height, onVisibleRectChange]);
 
   const flushBatch = useCallback(() => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
+    if (flushRafRef.current !== null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    if (flushFallbackTimerRef.current !== null) {
+      window.clearTimeout(flushFallbackTimerRef.current);
+      flushFallbackTimerRef.current = null;
     }
     const id = activeStrokeIdRef.current;
     if (!id || batchRef.current.length === 0) return;
     const pts = batchRef.current;
     batchRef.current = [];
+    lastFlushMsRef.current = performance.now();
     onStrokeAppend(id, pts);
   }, [onStrokeAppend]);
 
   const scheduleFlush = useCallback(() => {
-    if (flushTimerRef.current !== null) return;
-    // Short 12ms batch window for smooth low-latency LAN streaming
-    flushTimerRef.current = window.setTimeout(() => {
-      flushTimerRef.current = null;
+    const now = performance.now();
+    // Immediate send if >= 8ms elapsed since last flush for crisp low-latency ink
+    if (now - lastFlushMsRef.current >= 8) {
       flushBatch();
-    }, 12);
+      return;
+    }
+    if (flushRafRef.current === null) {
+      flushRafRef.current = requestAnimationFrame(flushBatch);
+    }
+    if (flushFallbackTimerRef.current === null) {
+      flushFallbackTimerRef.current = window.setTimeout(flushBatch, 10);
+    }
   }, [flushBatch]);
 
+  const captureDrawingEvent = useCallback(
+    (nativeEvent: PointerEvent) => {
+      const strokeId = activeStrokeIdRef.current;
+      if (!strokeId || drawingPointerIdRef.current !== nativeEvent.pointerId) return;
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const entry = activeStrokesRef.current.get(strokeId);
+      const samples = extractCoalescedSamples(nativeEvent);
+      let added = false;
+
+      for (const ev of samples) {
+        const sx = ev.clientX - rect.left;
+        const sy = ev.clientY - rect.top;
+        const cur = { x: sx, y: sy, t: ev.timeStamp };
+        // Only suppress exact duplicate (same coords + same timestamp); NEVER drop small moves/corners
+        if (isDuplicateSample(lastSampleRef.current, cur)) continue;
+        lastSampleRef.current = cur;
+
+        const world = screenToWorld(sx, sy, viewportRef.current);
+        const pt: InkPoint = {
+          x: world.x,
+          y: world.y,
+          p: ev.pressure > 0 ? Math.min(1, ev.pressure) : 0.5,
+          t: Date.now(),
+        };
+        entry?.points.push(pt);
+        batchRef.current.push(pt);
+        added = true;
+      }
+
+      if (added) {
+        scheduleOverlayDraw();
+        scheduleFlush();
+      }
+    },
+    [scheduleOverlayDraw, scheduleFlush],
+  );
+
+  // Listen to pointerrawupdate when supported by Android Chrome for earliest hardware sample arrival
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !('onpointerrawupdate' in el)) return;
+    const onRaw = (ev: Event) => {
+      captureDrawingEvent(ev as PointerEvent);
+    };
+    el.addEventListener('pointerrawupdate', onRaw, { passive: true });
+    return () => {
+      el.removeEventListener('pointerrawupdate', onRaw);
+    };
+  }, [captureDrawingEvent]);
+
   const cancelActiveStroke = useCallback(() => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
+    if (flushRafRef.current !== null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    if (flushFallbackTimerRef.current !== null) {
+      window.clearTimeout(flushFallbackTimerRef.current);
+      flushFallbackTimerRef.current = null;
     }
     const id = activeStrokeIdRef.current;
     if (id) {
@@ -211,14 +413,20 @@ export function WritingPad({
       batchRef.current = [];
       activeStrokeIdRef.current = null;
       drawingPointerIdRef.current = null;
+      lastSampleRef.current = null;
       onStrokeCommit(id, finalPts);
+      requestAnimationFrame(() => {
+        if (activeStrokesRef.current.delete(id)) {
+          drawOverlayNow();
+        }
+      });
     }
-  }, [onStrokeCommit]);
+  }, [onStrokeCommit, drawOverlayNow]);
 
   const eraseAt = useCallback(
     (sx: number, sy: number) => {
-      const world = screenToWorld(sx, sy, viewport);
-      const radius = 18 / viewport.zoom;
+      const world = screenToWorld(sx, sy, viewportRef.current);
+      const radius = 18 / viewportRef.current.zoom;
       const hits: string[] = [];
       for (const s of strokes) {
         if (erasedRef.current.has(s.id)) continue;
@@ -229,7 +437,7 @@ export function WritingPad({
       }
       if (hits.length > 0) onErase(hits);
     },
-    [viewport, strokes, onErase],
+    [strokes, onErase],
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -245,7 +453,6 @@ export function WritingPad({
       // ignore
     }
 
-    // Two-finger pinch/pan gesture takes priority smoothly
     if (pointersRef.current.size === 2) {
       cancelActiveStroke();
       isErasingRef.current = false;
@@ -282,8 +489,23 @@ export function WritingPad({
       p: e.pressure > 0 ? Math.min(1, e.pressure) : 0.5,
       t: Date.now(),
     };
-    activeStrokeIdRef.current = onStrokeStart(activeTool, color, size, point);
+    lastSampleRef.current = { x: sx, y: sy, t: e.timeStamp };
+    lastFlushMsRef.current = performance.now();
+    const strokeId = onStrokeStart(activeTool, inkStyle, color, size, point);
+    activeStrokeIdRef.current = strokeId;
     batchRef.current = [];
+    activeStrokesRef.current.set(strokeId, {
+      data: {
+        tool: activeTool,
+        style: inkStyle,
+        color,
+        size,
+        opacity: activeTool === 'highlighter' ? 0.36 : 1,
+        points: [point],
+      },
+      points: [point],
+    });
+    drawOverlayNow();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -330,21 +552,7 @@ export function WritingPad({
       return;
     }
 
-    if (activeStrokeIdRef.current && drawingPointerIdRef.current === e.pointerId) {
-      const native = e.nativeEvent;
-      const coalesced =
-        typeof native.getCoalescedEvents === 'function' ? native.getCoalescedEvents() : [native];
-      for (const ev of coalesced) {
-        const world = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top, viewport);
-        batchRef.current.push({
-          x: world.x,
-          y: world.y,
-          p: ev.pressure > 0 ? Math.min(1, ev.pressure) : 0.5,
-          t: Date.now(),
-        });
-      }
-      scheduleFlush();
-    }
+    captureDrawingEvent(e.nativeEvent);
   };
 
   const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -371,16 +579,29 @@ export function WritingPad({
     }
 
     if (activeStrokeIdRef.current && drawingPointerIdRef.current === e.pointerId) {
-      if (flushTimerRef.current !== null) {
-        window.clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
+      // Capture final pointerup point so sharp stroke tails/corners aren't clipped
+      captureDrawingEvent(e.nativeEvent);
+
+      if (flushRafRef.current !== null) {
+        cancelAnimationFrame(flushRafRef.current);
+        flushRafRef.current = null;
+      }
+      if (flushFallbackTimerRef.current !== null) {
+        window.clearTimeout(flushFallbackTimerRef.current);
+        flushFallbackTimerRef.current = null;
       }
       const id = activeStrokeIdRef.current;
       const finalPts = batchRef.current;
       activeStrokeIdRef.current = null;
       drawingPointerIdRef.current = null;
+      lastSampleRef.current = null;
       batchRef.current = [];
       onStrokeCommit(id, finalPts);
+      requestAnimationFrame(() => {
+        if (activeStrokesRef.current.delete(id)) {
+          drawOverlayNow();
+        }
+      });
     }
   };
 
@@ -416,6 +637,11 @@ export function WritingPad({
           ))}
         </Layer>
       </Stage>
+      <canvas
+        ref={overlayCanvasRef}
+        className="pad-active-overlay"
+        style={{ width: dims.width, height: dims.height }}
+      />
     </div>
   );
-}
+});

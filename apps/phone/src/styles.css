@@ -102,6 +102,11 @@ body,
   font-size: 11px;
   font-weight: 600;
 }
+.mini-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
 
 .pad-canvas-wrap {
   position: relative;
@@ -115,6 +120,13 @@ body,
   position: absolute;
   inset: 0;
   touch-action: none;
+}
+
+.pad-active-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .pad-overlay-error {

@@ -10,6 +10,9 @@ export type DrawingTool = z.infer<typeof ToolSchema>;
 export const ActiveToolSchema = z.enum(['pen', 'highlighter', 'eraser', 'pan']);
 export type ActiveTool = z.infer<typeof ActiveToolSchema>;
 
+export const InkStyleSchema = z.enum(['crisp', 'smooth']);
+export type InkStyle = z.infer<typeof InkStyleSchema>;
+
 export const BackgroundSchema = z.enum(['plain', 'ruled', 'graph']);
 export type CanvasBackground = z.infer<typeof BackgroundSchema>;
 
@@ -30,9 +33,20 @@ export const InkPointSchema = z.object({
 });
 export type InkPoint = z.infer<typeof InkPointSchema>;
 
+export const CompactPointSchema = z.union([
+  z.tuple([z.number().finite(), z.number().finite(), z.number().finite().min(0).max(1)]),
+  z.tuple([
+    z.number().finite(),
+    z.number().finite(),
+    z.number().finite().min(0).max(1),
+    z.number().finite(),
+  ]),
+]);
+
 export const StrokeSchema = z.object({
   id: z.string().uuid(),
   tool: ToolSchema,
+  style: InkStyleSchema.optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
   size: z.number().finite().positive().max(120),
   opacity: z.number().finite().min(0.05).max(1),
@@ -92,6 +106,7 @@ export const StrokeStartSchema = z.object({
   ...OperationEnvelope,
   strokeId: z.string().uuid(),
   tool: ToolSchema,
+  style: InkStyleSchema.optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
   size: z.number().finite().positive().max(120),
   opacity: z.number().finite().min(0.05).max(1),
@@ -102,7 +117,8 @@ export const StrokeAppendSchema = z.object({
   type: z.literal('stroke:append'),
   ...OperationEnvelope,
   strokeId: z.string().uuid(),
-  points: z.array(InkPointSchema).min(1).max(MAX_APPEND_BATCH_SIZE),
+  points: z.array(InkPointSchema).min(1).max(MAX_APPEND_BATCH_SIZE).optional(),
+  pts: z.array(CompactPointSchema).min(1).max(MAX_APPEND_BATCH_SIZE).optional(),
 });
 
 export const StrokeCommitSchema = z.object({
@@ -110,6 +126,7 @@ export const StrokeCommitSchema = z.object({
   ...OperationEnvelope,
   strokeId: z.string().uuid(),
   points: z.array(InkPointSchema).max(MAX_APPEND_BATCH_SIZE).optional(),
+  pts: z.array(CompactPointSchema).max(MAX_APPEND_BATCH_SIZE).optional(),
 });
 
 export const ObjectEraseSchema = z.object({
@@ -295,12 +312,30 @@ export type ServerMessage = z.infer<typeof ServerMessageSchema>;
 
 export function parseClientMessage(raw: unknown): ClientMessage | null {
   const result = ClientMessageSchema.safeParse(raw);
-  return result.success ? result.data : null;
+  if (!result.success) return null;
+  const msg = result.data;
+  if (
+    msg.type === 'stroke:append' &&
+    (msg.points?.length ?? 0) === 0 &&
+    (msg.pts?.length ?? 0) === 0
+  ) {
+    return null;
+  }
+  return msg;
 }
 
 export function parseServerMessage(raw: unknown): ServerMessage | null {
   const result = ServerMessageSchema.safeParse(raw);
-  return result.success ? result.data : null;
+  if (!result.success) return null;
+  const msg = result.data;
+  if (
+    msg.type === 'stroke:append' &&
+    (msg.points?.length ?? 0) === 0 &&
+    (msg.pts?.length ?? 0) === 0
+  ) {
+    return null;
+  }
+  return msg;
 }
 
 /**

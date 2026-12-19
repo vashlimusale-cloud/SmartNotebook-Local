@@ -156,4 +156,31 @@ describe('protocol event validation', () => {
       expect(id).toMatch(uuidRegex);
     }
   });
+
+  it('validates compact tuple stroke:append and rejects empty append payload', () => {
+    const strokeId = createOperationId();
+    expect(
+      parseClientMessage({
+        type: 'stroke:append',
+        operationId: createOperationId(),
+        sequence: 1,
+        sentAtMs: 1000,
+        strokeId,
+        pts: [
+          [12.34, 56.78, 0.52],
+          [15.0, 60.1, 0.7, 1008],
+        ],
+      }),
+    ).not.toBeNull();
+
+    expect(
+      parseClientMessage({
+        type: 'stroke:append',
+        operationId: createOperationId(),
+        sequence: 2,
+        sentAtMs: 1000,
+        strokeId,
+      }),
+    ).toBeNull();
+  });
 });

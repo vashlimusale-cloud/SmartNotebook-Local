@@ -9,6 +9,7 @@ import {
   OperationDeduplicator,
   parseClientMessage,
   PROTOCOL_VERSION,
+  unpackPoints,
   type ClientMessage,
   type ClientRole,
   type PairingInfo,
@@ -269,6 +270,7 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       doc.startStroke({
         strokeId: msg.strokeId,
         tool: msg.tool,
+        style: msg.style,
         color: msg.color,
         size: msg.size,
         opacity: msg.opacity,
@@ -299,7 +301,8 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     }
 
     case 'stroke:append': {
-      const updated = doc.appendStroke(msg.strokeId, msg.points);
+      const appendPoints = msg.pts ? unpackPoints(msg.pts) : (msg.points ?? []);
+      const updated = doc.appendStroke(msg.strokeId, appendPoints);
       if (!updated) {
         sendJson(client.ws, {
           type: 'ack',
@@ -334,7 +337,8 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     }
 
     case 'stroke:commit': {
-      const committed = doc.commitStroke(msg.strokeId, msg.points);
+      const finalPoints = msg.pts ? unpackPoints(msg.pts) : msg.points;
+      const committed = doc.commitStroke(msg.strokeId, finalPoints);
       if (!committed) {
         sendJson(client.ws, {
           type: 'ack',
@@ -567,9 +571,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024 });
+// Disable Nagle's algorithm immediately on all incoming TCP sockets for minimal hotspot latency
+server.on('connection', (socket) => {
+  socket.setNoDelay(true);
+});
+
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  maxPayload: 1024 * 1024,
+  perMessageDeflate: false,
+});
 
 wss.on('connection', (ws, req) => {
+  // Explicitly ensure TCP_NODELAY on every WebSocket socket
+  req.socket.setNoDelay(true);
   const remoteIp = req.socket.remoteAddress;
   let activeClient: ConnectedClient | null = null;
 

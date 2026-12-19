@@ -5,6 +5,9 @@ export interface LatencySnapshot {
   e2eSamples: number;
   serverToDisplayP50: number | null;
   serverToDisplayP95: number | null;
+  activeRenderAvgMs: number | null;
+  activeRenderP95Ms: number | null;
+  pointsPerSec: number;
   rttMs: number | null;
   clockOffsetMs: number;
   fps: number;
@@ -20,12 +23,16 @@ function percentile(sorted: readonly number[], p: number): number | null {
 }
 
 /**
- * Rolling metrics collector for Phase 0 real-device latency & FPS verification.
+ * Rolling metrics collector for Phase 0.5 root-cause latency visibility:
+ * separates network RTT, phone->desktop E2E latency, active 2D canvas render time,
+ * and incoming hardware points/sec.
  */
 export class LatencyMetrics {
   private readonly maxSamples = 240;
   private e2eBuffer: number[] = [];
   private srvBuffer: number[] = [];
+  private activeRenderBuffer: number[] = [];
+  private pointTimestamps: Array<{ t: number; count: number }> = [];
   private frameTimestamps: number[] = [];
   private lastRemoteEventPerfMs: number | null = null;
 
@@ -40,6 +47,23 @@ export class LatencyMetrics {
     const cutoff = nowPerfMs - 1500;
     while (this.frameTimestamps.length > 0 && this.frameTimestamps[0] < cutoff) {
       this.frameTimestamps.shift();
+    }
+  }
+
+  recordActiveRenderMs(durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs < 0) return;
+    this.activeRenderBuffer.push(durationMs);
+    if (this.activeRenderBuffer.length > this.maxSamples) {
+      this.activeRenderBuffer.shift();
+    }
+  }
+
+  recordRemotePoints(count: number, nowPerfMs = performance.now()): void {
+    if (count <= 0) return;
+    this.pointTimestamps.push({ t: nowPerfMs, count });
+    const cutoff = nowPerfMs - 1000;
+    while (this.pointTimestamps.length > 0 && this.pointTimestamps[0].t < cutoff) {
+      this.pointTimestamps.shift();
     }
   }
 
@@ -81,9 +105,25 @@ export class LatencyMetrics {
     return Math.round((n - 1) / spanSec);
   }
 
+  getPointsPerSec(nowPerfMs = performance.now()): number {
+    const cutoff = nowPerfMs - 1000;
+    while (this.pointTimestamps.length > 0 && this.pointTimestamps[0].t < cutoff) {
+      this.pointTimestamps.shift();
+    }
+    let total = 0;
+    for (const entry of this.pointTimestamps) total += entry.count;
+    return total;
+  }
+
   getSnapshot(): LatencySnapshot {
     const e2eSorted = [...this.e2eBuffer].sort((a, b) => a - b);
     const srvSorted = [...this.srvBuffer].sort((a, b) => a - b);
+    const renderSorted = [...this.activeRenderBuffer].sort((a, b) => a - b);
+    const renderAvg =
+      this.activeRenderBuffer.length > 0
+        ? this.activeRenderBuffer.reduce((s, v) => s + v, 0) / this.activeRenderBuffer.length
+        : null;
+
     return {
       e2eP50: percentile(e2eSorted, 50),
       e2eP95: percentile(e2eSorted, 95),
@@ -91,6 +131,9 @@ export class LatencyMetrics {
       e2eSamples: e2eSorted.length,
       serverToDisplayP50: percentile(srvSorted, 50),
       serverToDisplayP95: percentile(srvSorted, 95),
+      activeRenderAvgMs: renderAvg,
+      activeRenderP95Ms: percentile(renderSorted, 95),
+      pointsPerSec: this.getPointsPerSec(),
       rttMs: this.rttMs,
       clockOffsetMs: this.clockOffsetMs,
       fps: this.getFps(),
@@ -106,6 +149,8 @@ export class LatencyMetrics {
   reset(): void {
     this.e2eBuffer = [];
     this.srvBuffer = [];
+    this.activeRenderBuffer = [];
+    this.pointTimestamps = [];
     this.remoteEventCount = 0;
     this.sequenceGaps = 0;
     this.lastSeqBySession.clear();

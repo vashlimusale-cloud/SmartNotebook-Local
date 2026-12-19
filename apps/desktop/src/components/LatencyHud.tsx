@@ -9,9 +9,9 @@ interface LatencyHudProps {
   onClose: () => void;
 }
 
-function fmt(val: number | null): string {
+function fmt(val: number | null, digits = 1): string {
   if (val === null) return '—';
-  return `${val.toFixed(1)} ms`;
+  return `${val.toFixed(digits)} ms`;
 }
 
 export function LatencyHud({ stats, strokeCount, zoom, onReset, onClose }: LatencyHudProps) {
@@ -33,6 +33,14 @@ export function LatencyHud({ stats, strokeCount, zoom, onReset, onClose }: Laten
 
       <div className="hud-grid">
         <div className="hud-stat">
+          <span className="hud-label">Host RTT</span>
+          <span className="hud-value cyan">{fmt(stats.rttMs)}</span>
+        </div>
+        <div className="hud-stat">
+          <span className="hud-label">Points / sec</span>
+          <span className="hud-value cyan">{stats.pointsPerSec}</span>
+        </div>
+        <div className="hud-stat">
           <span className="hud-label">E2E p50</span>
           <span className="hud-value accent">{fmt(stats.e2eP50)}</span>
         </div>
@@ -41,16 +49,16 @@ export function LatencyHud({ stats, strokeCount, zoom, onReset, onClose }: Laten
           <span className="hud-value warn">{fmt(stats.e2eP95)}</span>
         </div>
         <div className="hud-stat">
+          <span className="hud-label">Active Render</span>
+          <span className="hud-value">{fmt(stats.activeRenderAvgMs, 2)}</span>
+        </div>
+        <div className="hud-stat">
+          <span className="hud-label">Render p95</span>
+          <span className="hud-value">{fmt(stats.activeRenderP95Ms, 2)}</span>
+        </div>
+        <div className="hud-stat">
           <span className="hud-label">Srv→Disp p50</span>
           <span className="hud-value">{fmt(stats.serverToDisplayP50)}</span>
-        </div>
-        <div className="hud-stat">
-          <span className="hud-label">Srv→Disp p95</span>
-          <span className="hud-value">{fmt(stats.serverToDisplayP95)}</span>
-        </div>
-        <div className="hud-stat">
-          <span className="hud-label">Host RTT</span>
-          <span className="hud-value">{fmt(stats.rttMs)}</span>
         </div>
         <div className="hud-stat">
           <span className="hud-label">Canvas FPS</span>
@@ -67,7 +75,8 @@ export function LatencyHud({ stats, strokeCount, zoom, onReset, onClose }: Laten
         <span>Offset: {stats.clockOffsetMs.toFixed(0)}ms</span>
       </div>
       <div className="hud-footnote">
-        Shortcut: press <kbd>L</kbd> to toggle HUD. E2E latency uses ping/pong clock-offset sync.
+        Shortcut: <kbd>L</kbd> to toggle HUD. Active stroke uses dedicated 2D overlay (0 React
+        renders/pt).
       </div>
     </aside>
   );

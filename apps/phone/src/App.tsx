@@ -14,19 +14,24 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {
+  chunkPoints,
   createOperationId,
+  MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
+  packPoints,
   parseServerMessage,
   PROTOCOL_VERSION,
+  unpackPoints,
   type ActiveTool,
   type CanvasBackground,
   type ClientMessage,
   type DrawingTool,
   type InkPoint,
+  type InkStyle,
   type StrokeRecord,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
-import { WritingPad } from './components/WritingPad';
+import { WritingPad, type PadActiveInkHandle } from './components/WritingPad';
 
 const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
 const WIDTH_PRESETS = [2.5, 4.5, 8, 13];
@@ -46,6 +51,7 @@ function detectDeviceLabel(): string {
 
 export function App() {
   const docRef = useRef(new NotebookDocument());
+  const activeInkRef = useRef<PadActiveInkHandle>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const seqRef = useRef(0);
   const clockOffsetRef = useRef(0);
@@ -58,6 +64,7 @@ export function App() {
   const pendingRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(
     null,
   );
+  const ackBadgeTimerRef = useRef<number | null>(null);
 
   const [connState, setConnState] = useState<ConnState>('connecting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -69,28 +76,42 @@ export function App() {
   const [canRedo, setCanRedo] = useState(false);
   const [viewport, setViewport] = useState<ViewportState>({ x: 0, y: 0, zoom: 1 });
   const [activeTool, setActiveTool] = useState<ActiveTool>('pen');
+  const [inkStyle, setInkStyle] = useState<InkStyle>('crisp');
   const [color, setColor] = useState<string>('#0f172a');
   const [size, setSize] = useState<number>(4.5);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const syncFromDoc = useCallback(() => {
+  // Only sync COMMITTED strokes into React/Konva.
+  // Active in-progress strokes render imperatively on the dedicated 2D overlay canvas!
+  const syncCommittedFromDoc = useCallback(() => {
     const snap = docRef.current.getSnapshot();
-    setStrokes(snap.strokes);
+    setStrokes(docRef.current.getCommittedStrokes());
     setBackground(snap.background);
     setCanUndo(snap.canUndo);
     setCanRedo(snap.canRedo);
   }, []);
 
-  const queueAndSend = useCallback((msg: ClientMessage) => {
-    if ('operationId' in msg) {
-      outboxRef.current.set(msg.operationId, msg);
+  const scheduleAckBadgeUpdate = useCallback(() => {
+    if (ackBadgeTimerRef.current !== null) return;
+    ackBadgeTimerRef.current = window.setTimeout(() => {
+      ackBadgeTimerRef.current = null;
       setPendingAcks(outboxRef.current.size);
-    }
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
-    }
+    }, 150);
   }, []);
+
+  const queueAndSend = useCallback(
+    (msg: ClientMessage) => {
+      if ('operationId' in msg) {
+        outboxRef.current.set(msg.operationId, msg);
+        scheduleAckBadgeUpdate();
+      }
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    },
+    [scheduleAckBadgeUpdate],
+  );
 
   const makeEnvelope = useCallback(() => {
     const sequence = seqRef.current;
@@ -158,11 +179,9 @@ export function App() {
             } catch {
               // ignore
             }
-            // Strip one-time token from URL so reloads reuse sessionToken cleanly
             if (window.location.search.includes('token=')) {
               window.history.replaceState({}, '', window.location.pathname);
             }
-            // Resume sequence safely above both server record and any queued local ops
             let maxOutboxSeq = -1;
             for (const queued of outboxRef.current.values()) {
               if ('sequence' in queued && queued.sequence > maxOutboxSeq) {
@@ -171,11 +190,11 @@ export function App() {
             }
             seqRef.current = Math.max(msg.nextSequence, maxOutboxSeq + 1);
             docRef.current.loadSnapshot(msg.snapshot);
-            syncFromDoc();
+            activeInkRef.current?.clearAll();
+            syncCommittedFromDoc();
             setErrorMsg(null);
             setConnState('connected');
 
-            // Flush any unacked outbox operations (guaranteed no silent stroke loss across Wi-Fi blips)
             for (const queued of outboxRef.current.values()) {
               ws.send(JSON.stringify(queued));
             }
@@ -211,13 +230,14 @@ export function App() {
 
           case 'ack':
             outboxRef.current.delete(msg.operationId);
-            setPendingAcks(outboxRef.current.size);
+            scheduleAckBadgeUpdate();
             break;
 
           case 'stroke:start':
             docRef.current.startStroke({
               strokeId: msg.strokeId,
               tool: msg.tool,
+              style: msg.style,
               color: msg.color,
               size: msg.size,
               opacity: msg.opacity,
@@ -226,32 +246,51 @@ export function App() {
               authorSessionId: msg.authorSessionId,
               createdAtMs: msg.serverReceivedAtMs,
             });
-            syncFromDoc();
+            activeInkRef.current?.startRemoteStroke(msg.strokeId, {
+              tool: msg.tool,
+              style: msg.style,
+              color: msg.color,
+              size: msg.size,
+              opacity: msg.opacity,
+              points: [msg.point],
+            });
             break;
 
-          case 'stroke:append':
-            docRef.current.appendStroke(msg.strokeId, msg.points);
-            syncFromDoc();
+          case 'stroke:append': {
+            const pts = msg.pts ? unpackPoints(msg.pts) : (msg.points ?? []);
+            docRef.current.appendStroke(msg.strokeId, pts);
+            activeInkRef.current?.appendRemotePoints(msg.strokeId, pts);
             break;
+          }
 
-          case 'stroke:commit':
-            docRef.current.commitStroke(msg.strokeId, msg.points);
-            syncFromDoc();
+          case 'stroke:commit': {
+            const finalPts = msg.pts ? unpackPoints(msg.pts) : msg.points;
+            if (finalPts && finalPts.length > 0) {
+              activeInkRef.current?.appendRemotePoints(msg.strokeId, finalPts);
+            }
+            docRef.current.commitStroke(msg.strokeId, finalPts);
+            syncCommittedFromDoc();
+            activeInkRef.current?.removeStrokeDeferred(msg.strokeId);
             break;
+          }
 
           case 'object:erase':
             docRef.current.eraseStrokes(msg.strokeIds);
-            syncFromDoc();
+            for (const id of msg.strokeIds) {
+              activeInkRef.current?.clearStrokeNow(id);
+            }
+            syncCommittedFromDoc();
             break;
 
           case 'canvas:background':
             docRef.current.setBackground(msg.background);
-            syncFromDoc();
+            syncCommittedFromDoc();
             break;
 
           case 'history:sync':
             docRef.current.loadSnapshot(msg.snapshot);
-            syncFromDoc();
+            activeInkRef.current?.clearAll();
+            syncCommittedFromDoc();
             break;
 
           case 'error':
@@ -273,7 +312,6 @@ export function App() {
           pingTimer = null;
         }
         if (closedByUnmount) return;
-        // Don't spin endlessly on rejected pairing token
         if (ev.code === 4002 || ev.code === 4003) {
           setConnState('error');
           return;
@@ -294,9 +332,10 @@ export function App() {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (viewportEmitTimerRef.current !== null) window.clearTimeout(viewportEmitTimerRef.current);
+      if (ackBadgeTimerRef.current !== null) window.clearTimeout(ackBadgeTimerRef.current);
       wsRef.current?.close();
     };
-  }, [syncFromDoc]);
+  }, [syncCommittedFromDoc, scheduleAckBadgeUpdate]);
 
   const handleVisibleRectChange = useCallback(
     (rect: { x: number; y: number; width: number; height: number }) => {
@@ -313,12 +352,19 @@ export function App() {
   );
 
   const handleStrokeStart = useCallback(
-    (tool: DrawingTool, strokeColor: string, strokeSize: number, point: InkPoint): string => {
+    (
+      tool: DrawingTool,
+      style: InkStyle,
+      strokeColor: string,
+      strokeSize: number,
+      point: InkPoint,
+    ): string => {
       const strokeId = createOperationId();
       const opacity = tool === 'highlighter' ? 0.36 : 1;
       docRef.current.startStroke({
         strokeId,
         tool,
+        style,
         color: strokeColor,
         size: strokeSize,
         opacity,
@@ -327,12 +373,13 @@ export function App() {
         authorSessionId: 'local-phone',
         createdAtMs: Date.now(),
       });
-      syncFromDoc();
+      // Send immediately with zero React re-render
       queueAndSend({
         type: 'stroke:start',
         ...makeEnvelope(),
         strokeId,
         tool,
+        style,
         color: strokeColor,
         size: strokeSize,
         opacity,
@@ -340,48 +387,59 @@ export function App() {
       });
       return strokeId;
     },
-    [syncFromDoc, queueAndSend, makeEnvelope],
+    [queueAndSend, makeEnvelope],
   );
 
   const handleStrokeAppend = useCallback(
     (strokeId: string, points: InkPoint[]) => {
       docRef.current.appendStroke(strokeId, points);
-      syncFromDoc();
-      queueAndSend({
-        type: 'stroke:append',
-        ...makeEnvelope(),
-        strokeId,
-        points,
-      });
+      for (const chunk of chunkPoints(points, MAX_APPEND_BATCH_SIZE)) {
+        queueAndSend({
+          type: 'stroke:append',
+          ...makeEnvelope(),
+          strokeId,
+          pts: packPoints(chunk),
+        });
+      }
     },
-    [syncFromDoc, queueAndSend, makeEnvelope],
+    [queueAndSend, makeEnvelope],
   );
 
   const handleStrokeCommit = useCallback(
     (strokeId: string, finalPoints: InkPoint[]) => {
+      const chunks = chunkPoints(finalPoints, MAX_APPEND_BATCH_SIZE);
+      for (let i = 0; i < Math.max(0, chunks.length - 1); i += 1) {
+        queueAndSend({
+          type: 'stroke:append',
+          ...makeEnvelope(),
+          strokeId,
+          pts: packPoints(chunks[i]),
+        });
+      }
+      const tail = chunks.length > 0 ? chunks[chunks.length - 1] : undefined;
       docRef.current.commitStroke(strokeId, finalPoints);
-      syncFromDoc();
+      syncCommittedFromDoc();
       queueAndSend({
         type: 'stroke:commit',
         ...makeEnvelope(),
         strokeId,
-        points: finalPoints.length > 0 ? finalPoints : undefined,
+        pts: tail ? packPoints(tail) : undefined,
       });
     },
-    [syncFromDoc, queueAndSend, makeEnvelope],
+    [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
 
   const handleErase = useCallback(
     (strokeIds: string[]) => {
       docRef.current.eraseStrokes(strokeIds);
-      syncFromDoc();
+      syncCommittedFromDoc();
       queueAndSend({
         type: 'object:erase',
         ...makeEnvelope(),
         strokeIds,
       });
     },
-    [syncFromDoc, queueAndSend, makeEnvelope],
+    [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
 
   const handleUndo = () => {
@@ -396,8 +454,12 @@ export function App() {
     const order: CanvasBackground[] = ['graph', 'ruled', 'plain'];
     const next = order[(order.indexOf(background) + 1) % order.length];
     docRef.current.setBackground(next);
-    syncFromDoc();
+    syncCommittedFromDoc();
     queueAndSend({ type: 'canvas:background', ...makeEnvelope(), background: next });
+  };
+
+  const toggleInkStyle = () => {
+    setInkStyle((prev) => (prev === 'crisp' ? 'smooth' : 'crisp'));
   };
 
   const toggleFullscreen = async () => {
@@ -428,12 +490,20 @@ export function App() {
                 ? 'Pairing…'
                 : 'Offline'}
           </span>
-          {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} queued</span>}
+          {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} q</span>}
         </div>
 
         <div className="pad-top-actions">
+          <button
+            type="button"
+            className={`mini-btn ${inkStyle === 'crisp' ? 'active' : ''}`}
+            onClick={toggleInkStyle}
+            title="Ink style"
+          >
+            <span>{inkStyle === 'crisp' ? 'Crisp' : 'Smooth'}</span>
+          </button>
           <button type="button" className="mini-btn" onClick={cycleBackground} title="Background">
-            <Grid3X3 size={15} />
+            <Grid3X3 size={14} />
             <span>{background[0].toUpperCase() + background.slice(1)}</span>
           </button>
           <button
@@ -442,23 +512,25 @@ export function App() {
             onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
             title="Reset zoom"
           >
-            <RotateCcw size={14} />
+            <RotateCcw size={13} />
             <span>{Math.round(viewport.zoom * 100)}%</span>
           </button>
           <button type="button" className="mini-btn" onClick={toggleFullscreen} title="Fullscreen">
-            {isFullscreen ? <Minimize size={15} /> : <Maximize size={15} />}
+            {isFullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
           </button>
         </div>
       </header>
 
       <main className="pad-canvas-wrap">
         <WritingPad
+          ref={activeInkRef}
           strokes={strokes}
           background={background}
           viewport={viewport}
           onViewportChange={setViewport}
           onVisibleRectChange={handleVisibleRectChange}
           activeTool={activeTool}
+          inkStyle={inkStyle}
           color={color}
           size={size}
           onStrokeStart={handleStrokeStart}

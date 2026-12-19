@@ -41,6 +41,13 @@ body,
   user-select: none;
 }
 
+.active-ink-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
 /* Top bar */
 .top-bar {
   position: fixed;
@@ -362,6 +369,9 @@ body,
 }
 .hud-value.warn {
   color: #fbbf24;
+}
+.hud-value.cyan {
+  color: #38bdf8;
 }
 
 .hud-meta {

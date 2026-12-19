@@ -4,6 +4,7 @@ import type {
   DocumentSnapshot,
   DrawingTool,
   InkPoint,
+  InkStyle,
   StrokeRecord,
 } from './schemas.js';
 
@@ -46,6 +47,7 @@ export class NotebookDocument {
   startStroke(params: {
     strokeId: string;
     tool: DrawingTool;
+    style?: InkStyle;
     color: string;
     size: number;
     opacity: number;
@@ -57,6 +59,7 @@ export class NotebookDocument {
     const stroke: StrokeRecord = {
       id: params.strokeId,
       tool: params.tool,
+      style: params.style,
       color: params.color,
       size: params.size,
       opacity: params.opacity,

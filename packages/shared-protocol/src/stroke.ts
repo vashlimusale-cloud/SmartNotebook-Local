@@ -1,5 +1,5 @@
 import getStroke from 'perfect-freehand';
-import type { DrawingTool, InkPoint, StrokeRecord } from './schemas.js';
+import type { DrawingTool, InkPoint, InkStyle, StrokeRecord } from './schemas.js';
 
 export interface OutlinePoint {
   x: number;
@@ -8,13 +8,18 @@ export interface OutlinePoint {
 
 /**
  * Generates a smoothed closed polygon outline from world-space ink points
- * using perfect-freehand. Shared between desktop and phone so ink looks identical.
+ * using perfect-freehand.
+ *
+ * - `crisp` (default): minimal streamline & smoothing to preserve fast curves,
+ *   acute angles, and geometric corners accurately.
+ * - `smooth`: gentle stabilization for calligraphy/casual notes.
  */
 export function buildStrokeOutline(
   points: readonly InkPoint[],
   tool: DrawingTool,
   size: number,
   committed: boolean,
+  style: InkStyle = 'crisp',
 ): number[] {
   if (points.length === 0) return [];
 
@@ -25,16 +30,18 @@ export function buildStrokeOutline(
       ? getStroke(input, {
           size: size * 2.2,
           thinning: 0,
-          smoothing: 0.6,
-          streamline: 0.5,
+          smoothing: style === 'crisp' ? 0.18 : 0.45,
+          streamline: style === 'crisp' ? 0.08 : 0.35,
           simulatePressure: false,
+          start: { taper: 0, cap: true },
+          end: { taper: 0, cap: true },
           last: committed,
         })
       : getStroke(input, {
           size,
-          thinning: 0.52,
-          smoothing: 0.55,
-          streamline: 0.45,
+          thinning: style === 'crisp' ? 0.34 : 0.48,
+          smoothing: style === 'crisp' ? 0.16 : 0.42,
+          streamline: style === 'crisp' ? 0.06 : 0.32,
           simulatePressure: false,
           start: { taper: 0, cap: true },
           end: { taper: 0, cap: true },
@@ -48,6 +55,76 @@ export function buildStrokeOutline(
     flat[i * 2 + 1] = outline[i][1];
   }
   return flat;
+}
+
+export interface ActiveStrokeRenderData {
+  tool: DrawingTool;
+  color: string;
+  size: number;
+  opacity: number;
+  style?: InkStyle;
+  points: readonly InkPoint[];
+}
+
+/**
+ * Ultra-fast HTML5 Canvas 2D renderer for in-progress strokes.
+ * Draws directly in world coordinates (caller applies viewport transform)
+ * with exact line segments (zero corner rounding / zero lag) so active ink
+ * takes <0.2ms per frame without touching React or Konva.
+ */
+export function drawActiveStroke2D(
+  ctx: CanvasRenderingContext2D,
+  stroke: ActiveStrokeRenderData,
+): void {
+  const pts = stroke.points;
+  if (pts.length === 0) return;
+
+  ctx.save();
+  ctx.globalAlpha = stroke.opacity;
+  ctx.globalCompositeOperation = stroke.tool === 'highlighter' ? 'multiply' : 'source-over';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = stroke.color;
+  ctx.fillStyle = stroke.color;
+
+  const baseWidth = stroke.tool === 'highlighter' ? stroke.size * 2.2 : stroke.size;
+
+  if (pts.length === 1) {
+    const r = Math.max(0.75, baseWidth * 0.5);
+    ctx.beginPath();
+    ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  // In crisp mode or highlighter, render exact polyline segments so sharp corners
+  // and fast turns remain faithful to hardware samples with minimal CPU cost.
+  if (stroke.tool === 'highlighter' || (stroke.style ?? 'crisp') === 'crisp') {
+    ctx.lineWidth = baseWidth;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i += 1) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  // Smooth mode: lightweight quadratic midpoint curve (no corner cutting overshoot)
+  ctx.lineWidth = baseWidth;
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const midX = (pts[i].x + pts[i + 1].x) * 0.5;
+    const midY = (pts[i].y + pts[i + 1].y) * 0.5;
+    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last.x, last.y);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function distToSegmentSq(

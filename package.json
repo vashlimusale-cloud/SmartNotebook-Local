@@ -16,7 +16,10 @@
     "start": "pnpm --filter @smartnotebook/desktop start:host",
     "dev": "pnpm build && pnpm start",
     "test": "pnpm --filter @smartnotebook/shared-protocol test && pnpm --filter @smartnotebook/desktop test",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "tauri:check": "cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "tauri:test": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "tauri:run": "pnpm build && cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

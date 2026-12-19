@@ -1,0 +1,15 @@
+[package]
+name = "smartnotebook-desktop"
+version = "0.1.0"
+description = "SmartNotebook — Windows Authoritative Local Smartboard Host (Tauri 2)"
+authors = ["SmartNotebook Contributors"]
+edition = "2021"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

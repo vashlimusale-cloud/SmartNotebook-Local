@@ -9,6 +9,11 @@ dist-server/
 
 # Local runtime notebook state (never committed)
 .smartnotebook-phase0/
+.smartnotebook-data/
+
+# Rust / Tauri build artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
 
 # Logs & OS files
 *.log

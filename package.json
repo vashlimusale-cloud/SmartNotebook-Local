@@ -1,0 +1,25 @@
+{
+  "name": "smartnotebook-local",
+  "private": true,
+  "version": "0.0.0-phase0",
+  "description": "SmartNotebook — Windows authoritative local smartboard + Android LAN writing pad",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:protocol": "pnpm --filter @smartnotebook/shared-protocol build",
+    "build:desktop": "pnpm --filter @smartnotebook/desktop build",
+    "build:phone": "pnpm --filter @smartnotebook/phone build",
+    "build:server": "pnpm --filter @smartnotebook/desktop build:server",
+    "build": "pnpm build:protocol && pnpm build:phone && pnpm build:desktop && pnpm build:server",
+    "start": "pnpm --filter @smartnotebook/desktop start:host",
+    "dev": "pnpm build && pnpm start",
+    "test": "pnpm --filter @smartnotebook/shared-protocol test && pnpm --filter @smartnotebook/desktop test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

@@ -1,0 +1,241 @@
+:root {
+  --bg: #fcfcfd;
+  --bar: #0f172a;
+  --border: #e2e8f0;
+  --accent: #2563eb;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  background: var(--bg);
+}
+
+.phone-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.pad-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bar);
+  color: #f8fafc;
+  flex-shrink: 0;
+}
+
+.pad-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pad-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #334155;
+  color: #e2e8f0;
+}
+.pad-badge.connected {
+  background: rgba(22, 163, 74, 0.25);
+  color: #86efac;
+}
+.pad-badge.connecting {
+  background: rgba(245, 158, 11, 0.25);
+  color: #fde68a;
+}
+.pad-badge.disconnected,
+.pad-badge.error {
+  background: rgba(220, 38, 38, 0.3);
+  color: #fecaca;
+}
+
+.pad-queue {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: #d97706;
+  color: #fff;
+}
+
+.pad-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.9);
+  color: #e2e8f0;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pad-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.pad-stage {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+
+.pad-overlay-error {
+  position: absolute;
+  inset: 16px;
+  margin: auto;
+  max-width: 320px;
+  height: fit-content;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid #fecaca;
+  border-radius: 16px;
+  padding: 18px;
+  text-align: center;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.22);
+}
+.pad-overlay-error strong {
+  color: #b91c1c;
+  font-size: 16px;
+}
+.pad-overlay-error p {
+  font-size: 13px;
+  color: #475569;
+  margin: 8px 0 14px;
+}
+.retry-btn {
+  background: var(--bar);
+  color: #fff;
+  border: none;
+  border-radius: 10px;
+  padding: 9px 18px;
+  font-weight: 600;
+}
+
+.pad-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  background: #fff;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.pad-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.pad-tool-row.secondary {
+  justify-content: center;
+  gap: 10px;
+}
+
+.pad-tool-btn {
+  flex: 1;
+  max-width: 58px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: #f1f5f9;
+  color: #1e293b;
+}
+.pad-tool-btn.active {
+  background: var(--bar);
+  color: #fff;
+}
+.pad-tool-btn:disabled {
+  opacity: 0.35;
+}
+
+.pad-sep {
+  width: 1px;
+  height: 24px;
+  background: var(--border);
+}
+
+.pad-swatches {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pad-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.25);
+  padding: 0;
+}
+.pad-swatch.active {
+  box-shadow: 0 0 0 2.5px var(--accent);
+  transform: scale(1.1);
+}
+
+.pad-widths {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pad-width-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: #f8fafc;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pad-width-btn.active {
+  background: #dbeafe;
+  border-color: var(--accent);
+}
+.pad-width-dot {
+  border-radius: 50%;
+  background: var(--bar);
+  display: block;
+}

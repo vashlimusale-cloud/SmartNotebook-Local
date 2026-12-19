@@ -1,0 +1,184 @@
+import {
+  createOperationId,
+  parseServerMessage,
+  PROTOCOL_VERSION,
+  type ClientMessage,
+  type PairingInfo,
+  type ServerMessage,
+} from '@smartnotebook/shared-protocol';
+
+export type ConnectionState = 'connecting' | 'connected' | 'disconnected';
+
+export interface HostClientCallbacks {
+  onConnectionChange: (state: ConnectionState) => void;
+  onMessage: (msg: ServerMessage) => void;
+  onClockSample: (rttMs: number, clockOffsetMs: number) => void;
+}
+
+const SESSION_KEY = 'smartnotebook.desktop.sessionToken';
+
+export class DesktopHostClient {
+  private ws: WebSocket | null = null;
+  private closedByUser = false;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private sequence = 0;
+  private sessionToken: string | undefined;
+  private bestRttMs = Infinity;
+  private clockOffsetMs = 0;
+  private pendingPings = new Map<string, number>();
+
+  constructor(private readonly callbacks: HostClientCallbacks) {
+    try {
+      this.sessionToken = sessionStorage.getItem(SESSION_KEY) ?? undefined;
+    } catch {
+      this.sessionToken = undefined;
+    }
+  }
+
+  connect(): void {
+    this.closedByUser = false;
+    this.callbacks.onConnectionChange('connecting');
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    ws.addEventListener('open', () => {
+      this.sendRaw({
+        type: 'session:hello',
+        protocolVersion: PROTOCOL_VERSION,
+        role: 'desktop',
+        deviceLabel: 'Windows Laptop Smartboard',
+        sessionToken: this.sessionToken,
+        clientTimeMs: Date.now(),
+      });
+    });
+
+    ws.addEventListener('message', (event) => {
+      let json: unknown;
+      try {
+        json = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      const msg = parseServerMessage(json);
+      if (!msg) return;
+
+      if (msg.type === 'session:welcome') {
+        this.sessionToken = msg.sessionToken;
+        this.sequence = msg.nextSequence;
+        try {
+          sessionStorage.setItem(SESSION_KEY, msg.sessionToken);
+        } catch {
+          // ignore
+        }
+        this.callbacks.onConnectionChange('connected');
+        this.startPingLoop();
+      } else if (msg.type === 'pong') {
+        const sentAt = this.pendingPings.get(msg.pingId);
+        if (sentAt !== undefined) {
+          this.pendingPings.delete(msg.pingId);
+          const now = Date.now();
+          const rttMs = Math.max(0, now - sentAt);
+          const sampleOffset = msg.serverTimeMs - (sentAt + now) / 2;
+          // Prefer lower-RTT samples for accurate clock skew estimation
+          if (rttMs <= this.bestRttMs * 1.15 || !Number.isFinite(this.bestRttMs)) {
+            this.bestRttMs = Math.min(this.bestRttMs, rttMs);
+            this.clockOffsetMs = sampleOffset;
+          } else {
+            this.clockOffsetMs = this.clockOffsetMs * 0.9 + sampleOffset * 0.1;
+          }
+          this.callbacks.onClockSample(rttMs, this.clockOffsetMs);
+        }
+        return;
+      }
+
+      this.callbacks.onMessage(msg);
+    });
+
+    ws.addEventListener('close', () => {
+      this.stopPingLoop();
+      this.callbacks.onConnectionChange('disconnected');
+      if (!this.closedByUser) {
+        this.reconnectTimer = window.setTimeout(() => this.connect(), 1500);
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      ws.close();
+    });
+  }
+
+  disconnect(): void {
+    this.closedByUser = true;
+    this.stopPingLoop();
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  getClockOffsetMs(): number {
+    return this.clockOffsetMs;
+  }
+
+  nextOp(): { operationId: string; sequence: number; sentAtMs: number; clockOffsetMs: number } {
+    const sequence = this.sequence;
+    this.sequence += 1;
+    return {
+      operationId: createOperationId(),
+      sequence,
+      sentAtMs: Date.now(),
+      clockOffsetMs: this.clockOffsetMs,
+    };
+  }
+
+  sendRaw(msg: ClientMessage): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  regeneratePairing(selectedIp?: string): void {
+    this.sendRaw({ type: 'pairing:regenerate', selectedIp });
+  }
+
+  private startPingLoop(): void {
+    this.stopPingLoop();
+    const sendPing = () => {
+      const pingId = Math.random().toString(36).slice(2, 10);
+      this.pendingPings.set(pingId, Date.now());
+      this.sendRaw({
+        type: 'ping',
+        pingId,
+        clientTimeMs: Date.now(),
+      });
+    };
+    sendPing();
+    this.pingTimer = window.setInterval(sendPing, 2000);
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.pendingPings.clear();
+  }
+}
+
+export interface PairingApiResponse extends PairingInfo {
+  qrDataUrl: string;
+}
+
+export async function fetchPairingQr(): Promise<PairingApiResponse> {
+  const res = await fetch('/api/pairing', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch pairing QR (${res.status})`);
+  }
+  return (await res.json()) as PairingApiResponse;
+}

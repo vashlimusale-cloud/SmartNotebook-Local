@@ -918,6 +918,7 @@ export class NotebookStorage {
       const content = fs.readFileSync(p.journal, 'utf8').trim();
       if (content.length > 0) {
         const lines = content.split(/\r?\n/);
+        const existingStrokeIds = new Set(doc.getCommittedStrokes().map((s) => s.id));
         let replayed = 0;
         for (const line of lines) {
           if (!line.trim()) continue;
@@ -929,50 +930,79 @@ export class NotebookStorage {
             recovered = true;
             continue;
           }
-          if (entry.revision <= doc.revision && entry.kind !== 'snapshot') {
+          if (!entry || typeof entry !== 'object' || typeof entry.kind !== 'string') {
+            recovered = true;
             continue;
           }
-          if (entry.kind === 'commit-stroke') {
-            const exists = doc.getCommittedStrokes().some((s) => s.id === entry.stroke.id);
-            if (!exists) {
-              doc.startStroke({
-                strokeId: entry.stroke.id,
-                tool: entry.stroke.tool,
-                style: entry.stroke.style,
-                color: entry.stroke.color,
-                size: entry.stroke.size,
-                opacity: entry.stroke.opacity,
-                point: entry.stroke.points[0],
-                authorRole: entry.stroke.authorRole,
-                authorSessionId: entry.stroke.authorSessionId,
-                createdAtMs: entry.stroke.createdAtMs,
-              });
-              if (entry.stroke.points.length > 1) {
-                doc.appendStroke(entry.stroke.id, entry.stroke.points.slice(1));
+          if (
+            typeof entry.revision === 'number' &&
+            entry.revision <= doc.revision &&
+            entry.kind !== 'snapshot'
+          ) {
+            continue;
+          }
+          try {
+            if (entry.kind === 'commit-stroke') {
+              if (
+                !entry.stroke ||
+                typeof entry.stroke.id !== 'string' ||
+                !Array.isArray(entry.stroke.points) ||
+                entry.stroke.points.length === 0
+              ) {
+                recovered = true;
+                continue;
               }
-              doc.commitStroke(entry.stroke.id);
-              doc.revision = entry.revision;
+              if (!existingStrokeIds.has(entry.stroke.id)) {
+                doc.startStroke({
+                  strokeId: entry.stroke.id,
+                  tool: entry.stroke.tool,
+                  style: entry.stroke.style,
+                  color: entry.stroke.color,
+                  size: entry.stroke.size,
+                  opacity: entry.stroke.opacity,
+                  point: entry.stroke.points[0],
+                  authorRole: entry.stroke.authorRole,
+                  authorSessionId: entry.stroke.authorSessionId,
+                  createdAtMs: entry.stroke.createdAtMs,
+                  layerId: entry.stroke.layerId,
+                });
+                if (entry.stroke.points.length > 1) {
+                  doc.appendStroke(entry.stroke.id, entry.stroke.points.slice(1));
+                }
+                doc.commitStroke(entry.stroke.id);
+                existingStrokeIds.add(entry.stroke.id);
+                if (typeof entry.revision === 'number') doc.revision = entry.revision;
+                replayed += 1;
+              }
+            } else if (entry.kind === 'erase-strokes') {
+              doc.eraseObjects(entry.strokeIds ?? [], entry.shapeIds ?? []);
+              for (const sid of entry.strokeIds ?? []) existingStrokeIds.delete(sid);
+              if (typeof entry.revision === 'number') doc.revision = entry.revision;
+              replayed += 1;
+            } else if (entry.kind === 'erase-area') {
+              doc.applyAreaEraseDelta(
+                entry.removedStrokeIds ?? [],
+                entry.addedStrokes ?? [],
+                entry.removedShapeIds ?? [],
+              );
+              for (const sid of entry.removedStrokeIds ?? []) existingStrokeIds.delete(sid);
+              for (const s of entry.addedStrokes ?? []) existingStrokeIds.add(s.id);
+              if (typeof entry.revision === 'number') doc.revision = entry.revision;
+              replayed += 1;
+            } else if (entry.kind === 'set-background') {
+              doc.setBackground(entry.background);
+              if (typeof entry.revision === 'number') doc.revision = entry.revision;
+              replayed += 1;
+            } else if (entry.kind === 'snapshot') {
+              doc.hydrate(entry.state);
+              existingStrokeIds.clear();
+              for (const s of doc.getCommittedStrokes()) existingStrokeIds.add(s.id);
               replayed += 1;
             }
-          } else if (entry.kind === 'erase-strokes') {
-            doc.eraseObjects(entry.strokeIds, entry.shapeIds ?? []);
-            doc.revision = entry.revision;
-            replayed += 1;
-          } else if (entry.kind === 'erase-area') {
-            doc.applyAreaEraseDelta(
-              entry.removedStrokeIds,
-              entry.addedStrokes,
-              entry.removedShapeIds ?? [],
-            );
-            doc.revision = entry.revision;
-            replayed += 1;
-          } else if (entry.kind === 'set-background') {
-            doc.setBackground(entry.background);
-            doc.revision = entry.revision;
-            replayed += 1;
-          } else if (entry.kind === 'snapshot') {
-            doc.hydrate(entry.state);
-            replayed += 1;
+          } catch {
+            // Structurally corrupted journal entry — preserve prior committed state and continue
+            recovered = true;
+            continue;
           }
         }
         if (replayed > 0) {

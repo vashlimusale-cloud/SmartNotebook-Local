@@ -36,7 +36,8 @@ const LEGACY_PHASE0_FILE = process.env.SMARTNOTEBOOK_DATA_DIR
   ? undefined
   : path.join(REPO_ROOT, '.smartnotebook-phase0', 'active-notebook.json');
 
-const PORT = Number(process.env.PORT || 4321);
+const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 4321;
+let boundPort = PORT;
 const cliHostIp = process.argv
   .find((arg) => arg.startsWith('--host-ip='))
   ?.slice('--host-ip='.length);
@@ -112,7 +113,7 @@ function buildPairingInfo(): PairingInfo {
     selectedIp = candidates.find((c) => c.preferred)?.address ?? candidates[0].address;
   }
   const active = pairing.getActiveToken();
-  const phoneUrl = `http://${selectedIp}:${PORT}/phone/?token=${encodeURIComponent(active.token)}`;
+  const phoneUrl = `http://${selectedIp}:${boundPort}/phone/?token=${encodeURIComponent(active.token)}`;
   const connectedPhones = Array.from(clients.values())
     .filter((c) => c.role === 'phone')
     .map((c) => ({
@@ -1485,7 +1486,8 @@ const server = http.createServer(async (req, res) => {
       res.end(
         JSON.stringify({
           ok: true,
-          phase: 6,
+          version: '1.0.0',
+          phase: 7,
           schemaVersion: doc.schemaVersion,
           protocolVersion: PROTOCOL_VERSION,
           revision: doc.revision,
@@ -1493,15 +1495,31 @@ const server = http.createServer(async (req, res) => {
           textCount: doc.getTexts().length,
           imageCount: doc.getImages().length,
           shapeCount: doc.getShapes().length,
+          frameCount: doc.getFrames().length,
           layerCount: doc.getLayers().length,
+          activeNotebookId: nb.activeNotebook.id,
           activeNotebook: nb.activeNotebook.title,
           saveStatus: nb.saveStatus,
           recoveredFromCrash: nb.recoveredFromCrash,
           connectedClients: clients.size,
+          dedupTrackedIds: dedup.getTrackedIdCount(),
+          uptimeSec: Math.round(process.uptime()),
           selectedIp,
-          port: PORT,
+          port: boundPort,
         }),
       );
+      return;
+    }
+
+    if (pathname === '/api/internal/shutdown' && req.method === 'POST') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Loopback only' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, shuttingDown: true }));
+      setImmediate(() => gracefulShutdown('http-internal-shutdown', 0));
       return;
     }
 
@@ -1972,7 +1990,7 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-setInterval(() => {
+const pairingPollTimer = setInterval(() => {
   const info = buildPairingInfo();
   if (info.token !== lastPrintedToken) {
     lastPrintedToken = info.token;
@@ -1980,40 +1998,84 @@ setInterval(() => {
   }
 }, 5_000);
 
-for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(sig, () => {
-    console.log(`\n[host] Shutting down (${sig}), compacting active notebook...`);
-    try {
-      storage.compactNotebook(doc);
-      backupEngine.stopScheduler();
-  storage.close();
-    } catch (err) {
-      console.error('[host] Error during shutdown compaction:', err);
+let isShuttingDown = false;
+function gracefulShutdown(reason: string, exitCode = 0): void {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  clearInterval(pairingPollTimer);
+  console.log(`\n[host] Shutting down (${reason}), compacting active notebook...`);
+  try {
+    for (const client of clients.values()) {
+      try {
+        client.ws.close(1001, 'Host shutting down');
+      } catch {
+        // ignore socket close error
+      }
     }
-    process.exit(0);
-  });
+    clients.clear();
+    wss.close();
+    server.close();
+  } catch {
+    // ignore close errors
+  }
+  try {
+    storage.compactNotebook(doc);
+    backupEngine.stopScheduler();
+    storage.close();
+  } catch (err) {
+    console.error('[host] Error during shutdown compaction:', err);
+  }
+  process.exit(exitCode);
 }
+
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => gracefulShutdown(sig, 0));
+}
+
+server.on('error', (err: NodeJS.ErrnoException) => {
+  clearInterval(pairingPollTimer);
+  if (err.code === 'EADDRINUSE') {
+    console.error(
+      `[host] Port ${PORT} is already in use. Close the existing SmartNotebook instance or set PORT=<port>.`,
+    );
+  } else {
+    console.error('[host] HTTP server error:', err);
+  }
+  try {
+    backupEngine.stopScheduler();
+    storage.close();
+  } catch {
+    // ignore cleanup error
+  }
+  process.exit(1);
+});
 
 initActiveNotebook();
 
 server.listen(PORT, '0.0.0.0', async () => {
+  const addr = server.address();
+  if (addr && typeof addr === 'object') {
+    boundPort = addr.port;
+  }
   const info = buildPairingInfo();
   lastPrintedToken = info.token;
   const nb = storage.getStatusInfo();
 
   console.log('\n============================================================');
-  console.log(' SmartNotebook Local Host (Phase 1 — Core Drawing MVP)');
+  console.log(' SmartNotebook Local Host (v1.0.0 — Authoritative Local Host)');
   console.log('============================================================');
   console.log(` Active Notebook   : ${nb.activeNotebook.title} (${nb.activeNotebook.id})`);
   console.log(` Data Directory    : ${DATA_DIR}`);
   console.log(` SQLite DB         : ${storage.dbPath}`);
-  console.log(` Laptop Smartboard : http://localhost:${PORT}`);
+  console.log(` Laptop Smartboard : http://localhost:${boundPort}`);
   console.log(` Phone Pairing URL : ${info.phoneUrl}`);
   console.log('============================================================\n');
-  try {
-    const asciiQr = await QRCode.toString(info.phoneUrl, { type: 'terminal', small: true });
-    console.log(asciiQr);
-  } catch {
-    // ignore terminal QR error
+  if (process.env.SMARTNOTEBOOK_NO_QR !== '1') {
+    try {
+      const asciiQr = await QRCode.toString(info.phoneUrl, { type: 'terminal', small: true });
+      console.log(asciiQr);
+    } catch {
+      // ignore terminal QR error
+    }
   }
 });

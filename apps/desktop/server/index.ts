@@ -177,7 +177,7 @@ function broadcastPairingStatus(): void {
 }
 
 function broadcastNotebookStatus(): void {
-  broadcastToDesktops({ type: 'notebook:status', notebook: storage.getStatusInfo() });
+  broadcast({ type: 'notebook:status', notebook: storage.getStatusInfo() });
 }
 
 function sendError(
@@ -241,7 +241,7 @@ function finalizeClientSession(params: {
     nextSequence: dedup.getNextSequence(sessionId),
     snapshot: doc.getSnapshot(),
     pairing: params.role === 'desktop' ? buildPairingInfo() : undefined,
-    notebook: params.role === 'desktop' ? storage.getStatusInfo() : undefined,
+    notebook: storage.getStatusInfo(),
     instruments: instrumentsState,
     snapping: snappingSettings,
   });
@@ -413,8 +413,13 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
   }
 
   if (msg.type === 'notebook:open') {
-    if (client.role !== 'desktop') {
-      sendError(client.ws, 'FORBIDDEN', 'Only the desktop host can switch notebooks.');
+    const targetNb = storage.getNotebookSummary(msg.notebookId);
+    if (!targetNb) {
+      sendError(client.ws, 'NOTEBOOK_NOT_FOUND', 'Notebook could not be found.');
+      return;
+    }
+    if (client.role !== 'desktop' && targetNb.deletedAtMs) {
+      sendError(client.ws, 'FORBIDDEN', 'Cannot open a trashed notebook from a paired phone.');
       return;
     }
     storage.compactNotebook(doc);
@@ -1262,6 +1267,172 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       });
       return;
     }
+
+    case 'notebook:update-meta': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can update notebook metadata.', msg.operationId);
+        return;
+      }
+      const updated = storage.updateNotebookMeta(msg.notebookId, {
+        title: msg.title,
+        folderId: msg.folderId,
+        tags: msg.tags,
+        isFavorite: msg.isFavorite,
+        cover: msg.cover,
+      });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: updated ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      if (updated) broadcastNotebookStatus();
+      return;
+    }
+
+    case 'notebook:archive': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can archive notebooks.', msg.operationId);
+        return;
+      }
+      const updated = storage.setNotebookArchived(msg.notebookId, msg.archived);
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: updated ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      if (updated) broadcastNotebookStatus();
+      return;
+    }
+
+    case 'notebook:trash': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can trash notebooks.', msg.operationId);
+        return;
+      }
+      const res = storage.setNotebookTrashed(msg.notebookId, msg.trashed, doc);
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: res.summary ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      if (res.summary) {
+        broadcastNotebookStatus();
+        if (res.switchedActiveTo) {
+          broadcast({
+            type: 'history:sync',
+            snapshot: doc.getSnapshot(),
+            serverTimeMs: Date.now(),
+          });
+        }
+      }
+      return;
+    }
+
+    case 'notebook:delete-permanent': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can permanently delete notebooks.', msg.operationId);
+        return;
+      }
+      try {
+        // Automatic Phase 5 safety snapshot BEFORE permanent deletion
+        backupEngine.createSnapshot({
+          notebookId: msg.notebookId,
+          reason: 'pre-restore',
+          enqueueForDrive: false,
+        });
+      } catch {
+        // Continue if package already missing
+      }
+      const del = storage.permanentlyDeleteNotebook(msg.notebookId);
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: del.deleted ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+        reason: del.error,
+      });
+      if (del.deleted) broadcastNotebookStatus();
+      return;
+    }
+
+    case 'folder:create': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can create folders.', msg.operationId);
+        return;
+      }
+      storage.createFolder(msg.name, msg.color, msg.icon);
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      broadcastNotebookStatus();
+      return;
+    }
+
+    case 'folder:delete': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can delete folders.', msg.operationId);
+        return;
+      }
+      const ok = storage.deleteFolder(msg.folderId);
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: ok ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      if (ok) broadcastNotebookStatus();
+      return;
+    }
+
+    case 'pdf:import-pages': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can import PDF pages.', msg.operationId);
+        return;
+      }
+      const activeNbId = storage.getActiveNotebookId();
+      doc.importPdfPages(msg.pdfName, activeNbId, msg.pages);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      storage.reindexNotebookSearch(activeNbId, doc);
+      broadcast({
+        type: 'history:sync',
+        snapshot: doc.getSnapshot(),
+        serverTimeMs: now,
+      });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      broadcastNotebookStatus();
+      return;
+    }
   }
 }
 
@@ -1308,13 +1479,13 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const pathname = reqUrl.pathname;
 
-    if (pathname === '/api/health') {
+    if (pathname === '/api/health' || pathname === '/health') {
       const nb = storage.getStatusInfo();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: true,
-          phase: 5,
+          phase: 6,
           schemaVersion: doc.schemaVersion,
           protocolVersion: PROTOCOL_VERSION,
           revision: doc.revision,
@@ -1331,6 +1502,12 @@ const server = http.createServer(async (req, res) => {
           port: PORT,
         }),
       );
+      return;
+    }
+
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+      res.end();
       return;
     }
 
@@ -1368,10 +1545,22 @@ const server = http.createServer(async (req, res) => {
         }
         chunks.push(buf);
       }
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-        dataUrl?: string;
-        mimeType?: string;
-      };
+      let body: { dataUrl?: string; mimeType?: string };
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          dataUrl?: string;
+          mimeType?: string;
+        };
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid JSON body. Expected { dataUrl, mimeType }.' }));
+        return;
+      }
+      if (!body || typeof body !== 'object') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid JSON body. Expected { dataUrl, mimeType }.' }));
+        return;
+      }
       const mime = body.mimeType as SupportedImageMime | undefined;
       if (
         !body.dataUrl ||
@@ -1416,6 +1605,60 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'public, max-age=31536000, immutable',
       });
       fs.createReadStream(found.filePath).pipe(res);
+      return;
+    }
+
+    if (pathname === '/api/search' && req.method === 'GET') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Search endpoint is restricted to localhost.' }));
+        return;
+      }
+      const q = reqUrl.searchParams.get('q') ?? '';
+      const includeArchived = reqUrl.searchParams.get('includeArchived') === '1';
+      // Ensure active in-memory notebook frames/texts are fresh in search index
+      storage.reindexNotebookSearch(storage.getActiveNotebookId(), doc);
+      const hits = storage.searchAll(q, { includeArchived });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, hits }));
+      return;
+    }
+
+    if (pathname.startsWith('/api/notebooks/') && pathname.endsWith('/cover') && req.method === 'POST') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cover upload is restricted to localhost.' }));
+        return;
+      }
+      const nbId = pathname.slice('/api/notebooks/'.length, -'/cover'.length);
+      const nb = storage.getNotebookSummary(nbId);
+      if (!nb) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Notebook not found.' }));
+        return;
+      }
+      const rawMime = (req.headers['content-type'] ?? 'image/png').split(';')[0].trim().toLowerCase();
+      if (rawMime !== 'image/png' && rawMime !== 'image/jpeg' && rawMime !== 'image/webp') {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unsupported cover image type. Use PNG, JPEG, or WebP.' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > 8 * 1024 * 1024) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Cover image exceeds 8 MB limit.' }));
+          return;
+        }
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const saved = storage.saveImageAsset(nbId, Buffer.concat(chunks), rawMime as SupportedImageMime);
+      const url = `/api/assets/${nbId}/${saved.assetId}`;
+      // Stage asset only — client persists customCoverAssetUrl on Save Changes via notebook:update-meta
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, assetId: saved.assetId, url }));
       return;
     }
 

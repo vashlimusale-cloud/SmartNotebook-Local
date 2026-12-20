@@ -8,7 +8,10 @@ import {
   type CanvasBackground,
   type ClientRole,
   type NotebookStatusInfo,
+  type NotebookCoverStyle,
+  type NotebookFolder,
   type NotebookSummary,
+  type SearchHit,
   type SaveStatus,
   type SerializedNotebookState,
   type StrokeRecord,
@@ -31,7 +34,7 @@ const EXT_TO_MIME: Record<string, SupportedImageMime> = {
 };
 
 export interface NotebookManifest {
-  schemaVersion: 1 | 2 | 3 | 4;
+  schemaVersion: 1 | 2 | 3 | 4 | 5;
   notebookId: string;
   title: string;
   createdAtMs: number;
@@ -101,6 +104,21 @@ interface NotebookRow {
   stroke_count: number;
   is_active: number;
   package_dir: string;
+  folder_id?: string | null;
+  tags_json?: string | null;
+  is_favorite?: number | null;
+  cover_json?: string | null;
+  archived_at_ms?: number | null;
+  deleted_at_ms?: number | null;
+  frame_count?: number | null;
+}
+
+interface FolderRow {
+  id: string;
+  name: string;
+  color: string;
+  icon: string;
+  created_at_ms: number;
 }
 
 interface DeviceRow {
@@ -187,7 +205,9 @@ export class NotebookStorage {
         ON paired_devices(device_id, role);
     `);
 
+    this.ensurePhase6Schema();
     this.ensureDefaultNotebook(legacyPhase0File);
+    this.backfillSearchIndexAndFrameCounts();
   }
 
   close(): void {
@@ -200,6 +220,375 @@ export class NotebookStorage {
 
   getNotebookPackagePaths(notebookId: string) {
     return this.packagePaths(notebookId);
+  }
+
+  private ensurePhase6Schema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS folders (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT '#2563eb',
+        icon TEXT NOT NULL DEFAULT '📁',
+        created_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS search_index (
+        entry_id TEXT PRIMARY KEY,
+        notebook_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title_or_text TEXT NOT NULL,
+        frame_id TEXT,
+        x REAL,
+        y REAL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_search_index_notebook
+        ON search_index(notebook_id);
+      CREATE INDEX IF NOT EXISTS idx_search_index_kind
+        ON search_index(kind);
+    `);
+
+    const cols = this.db.prepare('PRAGMA table_info(notebooks)').all() as Array<{ name: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    const addCol = (name: string, ddl: string) => {
+      if (!colNames.has(name)) {
+        this.db.exec(`ALTER TABLE notebooks ADD COLUMN ${name} ${ddl}`);
+      }
+    };
+    addCol('folder_id', 'TEXT');
+    addCol('tags_json', "TEXT NOT NULL DEFAULT '[]'");
+    addCol('is_favorite', 'INTEGER NOT NULL DEFAULT 0');
+    addCol('cover_json', 'TEXT');
+    addCol('archived_at_ms', 'INTEGER');
+    addCol('deleted_at_ms', 'INTEGER');
+    addCol('frame_count', 'INTEGER NOT NULL DEFAULT 0');
+  }
+
+  private parseNotebookRow(row: NotebookRow): NotebookSummary {
+    let tags: string[] = [];
+    if (row.tags_json) {
+      try {
+        const parsed = JSON.parse(row.tags_json);
+        if (Array.isArray(parsed)) tags = parsed.filter((t): t is string => typeof t === 'string');
+      } catch {
+        // ignore
+      }
+    }
+    let cover: NotebookCoverStyle | undefined;
+    if (row.cover_json) {
+      try {
+        cover = JSON.parse(row.cover_json) as NotebookCoverStyle;
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      id: row.id,
+      title: row.title,
+      createdAtMs: row.created_at_ms,
+      updatedAtMs: row.updated_at_ms,
+      lastOpenedAtMs: row.last_opened_at_ms,
+      revision: row.revision,
+      strokeCount: row.stroke_count,
+      frameCount: row.frame_count ?? 0,
+      isActive: row.is_active === 1,
+      folderId: row.folder_id ?? null,
+      tags,
+      isFavorite: row.is_favorite === 1,
+      cover,
+      archivedAtMs: row.archived_at_ms ?? null,
+      deletedAtMs: row.deleted_at_ms ?? null,
+    };
+  }
+
+  listFolders(): NotebookFolder[] {
+    const rows = this.db
+      .prepare('SELECT * FROM folders ORDER BY name COLLATE NOCASE ASC')
+      .all() as unknown as FolderRow[];
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      color: r.color,
+      icon: r.icon,
+      createdAtMs: r.created_at_ms,
+    }));
+  }
+
+  createFolder(name: string, color = '#2563eb', icon = '📁'): NotebookFolder {
+    const clean = name.trim().slice(0, 64) || 'Subject';
+    const id = `fld-${crypto.randomUUID().slice(0, 10)}`;
+    const now = Date.now();
+    this.db
+      .prepare('INSERT INTO folders (id, name, color, icon, created_at_ms) VALUES (?, ?, ?, ?, ?)')
+      .run(id, clean, color, icon, now);
+    return { id, name: clean, color, icon, createdAtMs: now };
+  }
+
+  private backfillSearchIndexAndFrameCounts(): void {
+    const rows = this.db
+      .prepare('SELECT id FROM notebooks')
+      .all() as Array<{ id: string }>;
+    for (const r of rows) {
+      const hasEntry = this.db
+        .prepare('SELECT 1 FROM search_index WHERE notebook_id = ? LIMIT 1')
+        .get(r.id);
+      if (!hasEntry) {
+        this.reindexNotebookSearch(r.id);
+      }
+    }
+  }
+
+  deleteFolder(folderId: string): boolean {
+    const affected = this.db
+      .prepare('SELECT id FROM notebooks WHERE folder_id = ?')
+      .all(folderId) as Array<{ id: string }>;
+    const res = this.db.prepare('DELETE FROM folders WHERE id = ?').run(folderId);
+    if (res.changes > 0) {
+      this.db.prepare('UPDATE notebooks SET folder_id = NULL WHERE folder_id = ?').run(folderId);
+      for (const row of affected) {
+        this.reindexNotebookSearch(row.id);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  updateNotebookMeta(
+    notebookId: string,
+    updates: {
+      title?: string;
+      folderId?: string | null;
+      tags?: string[];
+      isFavorite?: boolean;
+      cover?: NotebookCoverStyle;
+    },
+  ): NotebookSummary | null {
+    const existing = this.getNotebookSummary(notebookId);
+    if (!existing) return null;
+
+    const now = Date.now();
+    const nextTitle = updates.title !== undefined ? updates.title.trim().slice(0, 120) || existing.title : existing.title;
+    const nextFolderId = updates.folderId !== undefined ? updates.folderId : (existing.folderId ?? null);
+    const nextTags = updates.tags !== undefined ? updates.tags.map((t) => t.trim()).filter(Boolean).slice(0, 20) : (existing.tags ?? []);
+    const nextFav = updates.isFavorite !== undefined ? (updates.isFavorite ? 1 : 0) : (existing.isFavorite ? 1 : 0);
+    const nextCover = updates.cover !== undefined ? updates.cover : existing.cover;
+
+    this.db
+      .prepare(
+        `UPDATE notebooks
+         SET title = ?, folder_id = ?, tags_json = ?, is_favorite = ?, cover_json = ?, updated_at_ms = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextFolderId,
+        JSON.stringify(nextTags),
+        nextFav,
+        nextCover ? JSON.stringify(nextCover) : null,
+        now,
+        notebookId,
+      );
+
+    const p = this.packagePaths(notebookId);
+    if (fs.existsSync(p.manifest)) {
+      try {
+        const m = JSON.parse(fs.readFileSync(p.manifest, 'utf8')) as NotebookManifest;
+        m.title = nextTitle;
+        m.updatedAtMs = now;
+        atomicWriteFileSync(p.manifest, JSON.stringify(m, null, 2));
+      } catch {
+        // ignore
+      }
+    }
+
+    this.reindexNotebookSearch(notebookId);
+    return this.getNotebookSummary(notebookId);
+  }
+
+  setNotebookArchived(notebookId: string, archived: boolean): NotebookSummary | null {
+    const existing = this.getNotebookSummary(notebookId);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE notebooks SET archived_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+      .run(archived ? now : null, now, notebookId);
+    return this.getNotebookSummary(notebookId);
+  }
+
+  setNotebookTrashed(
+    notebookId: string,
+    trashed: boolean,
+    activeDoc?: NotebookDocument | null,
+  ): { summary: NotebookSummary | null; switchedActiveTo: string | null } {
+    const existing = this.getNotebookSummary(notebookId);
+    if (!existing) return { summary: null, switchedActiveTo: null };
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE notebooks SET deleted_at_ms = ?, updated_at_ms = ? WHERE id = ?')
+      .run(trashed ? now : null, now, notebookId);
+
+    let switchedActiveTo: string | null = null;
+    if (trashed && this.activeNotebookId === notebookId) {
+      const candidate = this.db
+        .prepare(
+          'SELECT id FROM notebooks WHERE deleted_at_ms IS NULL AND id != ? ORDER BY archived_at_ms IS NULL DESC, last_opened_at_ms DESC LIMIT 1',
+        )
+        .get(notebookId) as { id: string } | undefined;
+
+      if (candidate) {
+        this.setActiveRow(candidate.id);
+        switchedActiveTo = candidate.id;
+      } else {
+        const fresh = this.createNotebook('Untitled Notebook', undefined, true);
+        switchedActiveTo = fresh.id;
+      }
+      if (activeDoc && switchedActiveTo) {
+        this.openNotebook(switchedActiveTo, activeDoc);
+      }
+    }
+
+    return {
+      summary: this.getNotebookSummary(notebookId),
+      switchedActiveTo,
+    };
+  }
+
+  permanentlyDeleteNotebook(notebookId: string): { deleted: boolean; error?: string } {
+    const existing = this.getNotebookSummary(notebookId);
+    if (!existing) return { deleted: false, error: 'Notebook not found.' };
+    if (!existing.deletedAtMs) {
+      return { deleted: false, error: 'Move notebook to Trash before permanent deletion.' };
+    }
+    if (this.activeNotebookId === notebookId) {
+      return { deleted: false, error: 'Cannot permanently delete the active notebook.' };
+    }
+
+    const p = this.packagePaths(notebookId);
+    this.db.prepare('DELETE FROM search_index WHERE notebook_id = ?').run(notebookId);
+    this.db.prepare('DELETE FROM notebooks WHERE id = ?').run(notebookId);
+    try {
+      if (fs.existsSync(p.dir)) {
+        fs.rmSync(p.dir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore fs cleanup error
+    }
+    return { deleted: true };
+  }
+
+  reindexNotebookSearch(notebookId: string, docOverride?: NotebookDocument | null): void {
+    const summary = this.getNotebookSummary(notebookId);
+    if (!summary) return;
+
+    let doc = docOverride ?? null;
+    if (!doc) {
+      const p = this.packagePaths(notebookId);
+      if (fs.existsSync(p.document)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(p.document, 'utf8')) as SerializedNotebookState;
+          doc = new NotebookDocument();
+          doc.hydrate(parsed);
+        } catch {
+          doc = null;
+        }
+      }
+    }
+
+    const folderName = summary.folderId
+      ? ((
+          this.db.prepare('SELECT name FROM folders WHERE id = ?').get(summary.folderId) as
+            | { name: string }
+            | undefined
+        )?.name ?? '')
+      : '';
+
+    this.db.prepare('DELETE FROM search_index WHERE notebook_id = ?').run(notebookId);
+    const insert = this.db.prepare(
+      `INSERT INTO search_index (entry_id, notebook_id, kind, title_or_text, frame_id, x, y, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const metaTokens = [summary.title, folderName, ...(summary.tags ?? [])].filter(Boolean).join(' · ');
+    insert.run(`nb:${notebookId}`, notebookId, 'notebook', metaTokens, null, null, null, summary.updatedAtMs);
+
+    if (doc) {
+      for (const frame of doc.getFrames()) {
+        insert.run(
+          `frame:${notebookId}:${frame.id}`,
+          notebookId,
+          'frame',
+          frame.title,
+          frame.id,
+          frame.x,
+          frame.y,
+          summary.updatedAtMs,
+        );
+      }
+      for (const textObj of doc.getTexts()) {
+        if (!textObj.text.trim()) continue;
+        insert.run(
+          `text:${notebookId}:${textObj.id}`,
+          notebookId,
+          'text',
+          textObj.text.trim().slice(0, 400),
+          null,
+          textObj.x,
+          textObj.y,
+          summary.updatedAtMs,
+        );
+      }
+      this.db
+        .prepare('UPDATE notebooks SET frame_count = ? WHERE id = ?')
+        .run(doc.getFrames().length, notebookId);
+    }
+  }
+
+  searchAll(query: string, options?: { includeArchived?: boolean; limit?: number }): SearchHit[] {
+    const q = query.trim();
+    if (!q) return [];
+    const includeArchived = options?.includeArchived ?? false;
+    const limit = Math.min(100, Math.max(1, options?.limit ?? 40));
+    const pattern = `%${q.replace(/[%_]/g, '')}%`;
+
+    const rows = this.db
+      .prepare(
+        `SELECT s.kind, s.notebook_id, n.title AS notebook_title, f.name AS folder_name,
+                s.title_or_text, s.frame_id, s.x, s.y, s.updated_at_ms
+         FROM search_index s
+         INNER JOIN notebooks n ON n.id = s.notebook_id
+         LEFT JOIN folders f ON f.id = n.folder_id
+         WHERE n.deleted_at_ms IS NULL
+           AND (? = 1 OR n.archived_at_ms IS NULL)
+           AND s.title_or_text LIKE ? COLLATE NOCASE
+         ORDER BY
+           CASE s.kind WHEN 'notebook' THEN 0 WHEN 'frame' THEN 1 ELSE 2 END ASC,
+           s.updated_at_ms DESC
+         LIMIT ?`,
+      )
+      .all(includeArchived ? 1 : 0, pattern, limit) as Array<{
+      kind: 'notebook' | 'frame' | 'text';
+      notebook_id: string;
+      notebook_title: string;
+      folder_name: string | null;
+      title_or_text: string;
+      frame_id: string | null;
+      x: number | null;
+      y: number | null;
+      updated_at_ms: number;
+    }>;
+
+    return rows.map((r) => ({
+      kind: r.kind,
+      notebookId: r.notebook_id,
+      notebookTitle: r.notebook_title,
+      folderName: r.folder_name,
+      snippet: r.title_or_text,
+      frameId: r.frame_id,
+      x: r.x,
+      y: r.y,
+      updatedAtMs: r.updated_at_ms,
+    }));
   }
 
   /**
@@ -308,6 +697,7 @@ export class NotebookStorage {
       this.lastError = null;
     }
 
+    this.reindexNotebookSearch(targetNotebookId, hydrated);
     return this.getNotebookSummary(targetNotebookId)!;
   }
 
@@ -412,10 +802,20 @@ export class NotebookStorage {
 
     this.db
       .prepare(
-        `INSERT INTO notebooks (id, title, created_at_ms, updated_at_ms, last_opened_at_ms, revision, stroke_count, is_active, package_dir)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        `INSERT INTO notebooks (id, title, created_at_ms, updated_at_ms, last_opened_at_ms, revision, stroke_count, frame_count, is_active, package_dir)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       )
-      .run(id, manifest.title, now, now, now, manifest.revision, manifest.strokeCount, p.dir);
+      .run(
+        id,
+        manifest.title,
+        now,
+        now,
+        now,
+        manifest.revision,
+        manifest.strokeCount,
+        manifest.frameCount ?? 0,
+        p.dir,
+      );
 
     if (makeActive) {
       this.setActiveRow(id);
@@ -423,6 +823,7 @@ export class NotebookStorage {
       this.recoveredFromCrash = false;
     }
 
+    this.reindexNotebookSearch(id, doc);
     this.saveStatus = 'saved';
     this.lastSavedAtMs = now;
     this.lastError = null;
@@ -453,6 +854,7 @@ export class NotebookStorage {
         // will rewrite on next compact
       }
     }
+    this.reindexNotebookSearch(notebookId);
     this.lastSavedAtMs = now;
     this.saveStatus = 'saved';
     return this.getNotebookSummary(notebookId);
@@ -470,32 +872,14 @@ export class NotebookStorage {
       .prepare('SELECT * FROM notebooks WHERE id = ?')
       .get(notebookId) as NotebookRow | undefined;
     if (!row) return null;
-    return {
-      id: row.id,
-      title: row.title,
-      createdAtMs: row.created_at_ms,
-      updatedAtMs: row.updated_at_ms,
-      lastOpenedAtMs: row.last_opened_at_ms,
-      revision: row.revision,
-      strokeCount: row.stroke_count,
-      isActive: row.is_active === 1,
-    };
+    return this.parseNotebookRow(row);
   }
 
   listNotebooks(): NotebookSummary[] {
     const rows = this.db
       .prepare('SELECT * FROM notebooks ORDER BY last_opened_at_ms DESC')
       .all() as unknown as NotebookRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      createdAtMs: row.created_at_ms,
-      updatedAtMs: row.updated_at_ms,
-      lastOpenedAtMs: row.last_opened_at_ms,
-      revision: row.revision,
-      strokeCount: row.stroke_count,
-      isActive: row.is_active === 1,
-    }));
+    return rows.map((row) => this.parseNotebookRow(row));
   }
 
   /**
@@ -689,6 +1073,7 @@ export class NotebookStorage {
         )
         .run(manifest.revision, manifest.strokeCount, now, id);
       this.journalOpsSinceCompact = 0;
+      this.reindexNotebookSearch(id, doc);
       this.lastSavedAtMs = now;
       this.lastError = null;
       this.saveStatus = 'saved';
@@ -705,6 +1090,7 @@ export class NotebookStorage {
     return {
       activeNotebook,
       notebooks: this.listNotebooks(),
+      folders: this.listFolders(),
       saveStatus: this.saveStatus,
       recoveredFromCrash: this.recoveredFromCrash,
       lastSavedAtMs: this.lastSavedAtMs,

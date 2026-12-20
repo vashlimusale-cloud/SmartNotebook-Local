@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-SmartNotebook uses only permissive open-source dependencies (MIT, Apache-2.0, BSD-3-Clause, ISC).
+SmartNotebook uses only permissive open-source dependencies (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC).
 
 ## JavaScript / TypeScript Dependencies
 | Package | License | Purpose |
@@ -9,6 +9,7 @@ SmartNotebook uses only permissive open-source dependencies (MIT, Apache-2.0, BS
 | `konva` / `react-konva` | MIT | Committed world-space 2D canvas engine & `Transformer` |
 | `perfect-freehand` | MIT | Smooth pressure/velocity ink outline generator |
 | `rbush` / `@types/rbush` | MIT | R-tree spatial index for instant lasso & multi-select |
+| `simplify-js` | BSD-2-Clause | Ramer-Douglas-Peucker simplification for offline smart shape recognition |
 | `zod` | MIT | Runtime protocol message validation |
 | `ws` | MIT | Low-latency WebSocket host server (`perMessageDeflate: false`, `TCP_NODELAY`) |
 | `qrcode` | MIT | Local QR code generation (PNG data URL + terminal ASCII) |

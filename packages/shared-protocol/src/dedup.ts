@@ -7,12 +7,12 @@ export interface DedupResult {
 }
 
 /**
- * Tracks seen operationIds (bounded LRU-like ring) and monotonic per-session
- * sequence numbers to suppress duplicates and detect gaps/out-of-order packets.
+ * Tracks seen operationIds in an O(1) bounded FIFO Set (using ES Set insertion order)
+ * and monotonic per-session sequence numbers to suppress duplicates and detect
+ * gaps/out-of-order packets without unbounded memory growth or O(N) array shifts.
  */
 export class OperationDeduplicator {
   private readonly maxIds: number;
-  private readonly seenOrder: string[] = [];
   private readonly seenSet = new Set<string>();
   private readonly lastSeqBySession = new Map<string, number>();
 
@@ -39,9 +39,8 @@ export class OperationDeduplicator {
     }
 
     this.seenSet.add(operationId);
-    this.seenOrder.push(operationId);
-    if (this.seenOrder.length > this.maxIds) {
-      const oldest = this.seenOrder.shift();
+    if (this.seenSet.size > this.maxIds) {
+      const oldest = this.seenSet.values().next().value;
       if (oldest !== undefined) {
         this.seenSet.delete(oldest);
       }
@@ -75,12 +74,15 @@ export class OperationDeduplicator {
     return this.seenSet.has(operationId);
   }
 
+  getTrackedIdCount(): number {
+    return this.seenSet.size;
+  }
+
   resetSession(sessionId: string): void {
     this.lastSeqBySession.delete(sessionId);
   }
 
   clear(): void {
-    this.seenOrder.length = 0;
     this.seenSet.clear();
     this.lastSeqBySession.clear();
     this.duplicateCount = 0;

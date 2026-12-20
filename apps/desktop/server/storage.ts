@@ -136,6 +136,8 @@ export class NotebookStorage {
   private lastSavedAtMs: number | null = null;
   private lastError: string | null = null;
   private journalOpsSinceCompact = 0;
+  /** Optional Phase 5 hook invoked before upgrading a notebook from an older schemaVersion. */
+  public onBeforeMigration: ((notebookId: string, fromSchemaVersion: number) => void) | null = null;
 
   constructor(dataDir: string, legacyPhase0File?: string) {
     this.dataDir = dataDir;
@@ -190,6 +192,123 @@ export class NotebookStorage {
 
   close(): void {
     this.db.close();
+  }
+
+  getDatabase(): DatabaseSync {
+    return this.db;
+  }
+
+  getNotebookPackagePaths(notebookId: string) {
+    return this.packagePaths(notebookId);
+  }
+
+  /**
+   * Atomically replaces a notebook's package contents (or creates a restored copy)
+   * from a checksum-verified Phase 5 backup bundle and reloads SQLite/WAL cleanly.
+   */
+  applyRestoredNotebookBundle(params: {
+    targetNotebookId: string;
+    title: string;
+    manifestJson: string;
+    documentJson: string;
+    assetsDirSource: string | null;
+    includeAssets: boolean;
+    createNewNotebookRow: boolean;
+    activeDocToReload?: NotebookDocument | null;
+  }): NotebookSummary {
+    const {
+      targetNotebookId,
+      title,
+      manifestJson,
+      documentJson,
+      assetsDirSource,
+      includeAssets,
+      createNewNotebookRow,
+      activeDocToReload,
+    } = params;
+
+    this.ensurePackageDirs(targetNotebookId);
+    const p = this.packagePaths(targetNotebookId);
+    const parsedDoc = JSON.parse(documentJson) as SerializedNotebookState;
+    const hydrated = new NotebookDocument();
+    hydrated.hydrate(parsedDoc);
+
+    const parsedManifest = JSON.parse(manifestJson) as Partial<NotebookManifest>;
+    const now = Date.now();
+    const updatedManifest: NotebookManifest = {
+      schemaVersion: DOCUMENT_SCHEMA_VERSION,
+      notebookId: targetNotebookId,
+      title,
+      createdAtMs: parsedManifest.createdAtMs ?? now,
+      updatedAtMs: now,
+      revision: hydrated.revision,
+      strokeCount: hydrated.getCommittedCount(),
+      textCount: hydrated.getTexts().length,
+      imageCount: hydrated.getImages().length,
+      shapeCount: hydrated.getShapes().length,
+      frameCount: hydrated.getFrames().length,
+      layerCount: hydrated.getLayers().length,
+      background: hydrated.background,
+    };
+
+    if (includeAssets && assetsDirSource && fs.existsSync(assetsDirSource)) {
+      fs.mkdirSync(p.assets, { recursive: true });
+      for (const existing of fs.readdirSync(p.assets)) {
+        try {
+          fs.unlinkSync(path.join(p.assets, existing));
+        } catch {
+          // ignore
+        }
+      }
+      for (const file of fs.readdirSync(assetsDirSource)) {
+        const srcFile = path.join(assetsDirSource, file);
+        if (fs.statSync(srcFile).isFile()) {
+          fs.copyFileSync(srcFile, path.join(p.assets, file));
+        }
+      }
+    }
+
+    atomicWriteFileSync(p.document, JSON.stringify(hydrated.serialize()));
+    atomicWriteFileSync(p.manifest, JSON.stringify(updatedManifest, null, 2));
+    // Clear uncompacted journal cleanly so WAL replay starts from this verified restore point
+    atomicWriteFileSync(p.journal, '');
+
+    if (createNewNotebookRow) {
+      this.db
+        .prepare(
+          `INSERT INTO notebooks
+            (id, title, created_at_ms, updated_at_ms, last_opened_at_ms, revision, stroke_count, is_active, package_dir)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        )
+        .run(
+          targetNotebookId,
+          title,
+          updatedManifest.createdAtMs,
+          now,
+          now,
+          hydrated.revision,
+          hydrated.getCommittedCount(),
+          p.dir,
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE notebooks
+           SET title = ?, updated_at_ms = ?, revision = ?, stroke_count = ?
+           WHERE id = ?`,
+        )
+        .run(title, now, hydrated.revision, hydrated.getCommittedCount(), targetNotebookId);
+    }
+
+    if (activeDocToReload && this.activeNotebookId === targetNotebookId) {
+      activeDocToReload.hydrate(hydrated.serialize());
+      this.journalOpsSinceCompact = 0;
+      this.lastSavedAtMs = now;
+      this.saveStatus = 'saved';
+      this.lastError = null;
+    }
+
+    return this.getNotebookSummary(targetNotebookId)!;
   }
 
   private packagePaths(notebookId: string) {
@@ -398,6 +517,14 @@ export class NotebookStorage {
 
     if (fs.existsSync(p.document)) {
       const parsed = JSON.parse(fs.readFileSync(p.document, 'utf8')) as SerializedNotebookState;
+      const diskVersion = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
+      if (diskVersion < DOCUMENT_SCHEMA_VERSION && this.onBeforeMigration) {
+        try {
+          this.onBeforeMigration(notebookId, diskVersion);
+        } catch {
+          // Never block opening a notebook if backup hook fails
+        }
+      }
       doc.hydrate(parsed);
     }
 

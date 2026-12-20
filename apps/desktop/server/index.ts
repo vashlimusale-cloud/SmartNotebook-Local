@@ -20,6 +20,7 @@ import {
 } from '@smartnotebook/shared-protocol';
 import { detectLanCandidates, isLoopbackAddress } from './network.js';
 import { PairingManager, type PendingApproval } from './pairing.js';
+import { BackupEngine } from './backupEngine.js';
 import { NotebookStorage, type SupportedImageMime } from './storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -78,6 +79,12 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 const storage = new NotebookStorage(DATA_DIR, LEGACY_PHASE0_FILE);
+const backupEngine = new BackupEngine(storage, {
+  onStatusChange: (status) => {
+    broadcastToDesktops({ type: 'backup:status', status });
+  },
+});
+backupEngine.startScheduler(60_000);
 const doc = new NotebookDocument();
 const dedup = new OperationDeduplicator(20_000);
 const pairing = new PairingManager(PAIRING_TTL_MS, Date.now(), storage);
@@ -246,6 +253,7 @@ function finalizeClientSession(params: {
     broadcastPairingStatus();
   } else {
     console.log(`[ws] Desktop connected: "${params.deviceLabel}"`);
+    sendJson(params.ws, { type: 'backup:status', status: backupEngine.getStatus() });
   }
 }
 
@@ -463,6 +471,15 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     if (msg.type === 'snapping:update') {
     snappingSettings = msg.settings;
     broadcast({ type: 'snapping:sync', settings: snappingSettings }, client.sessionId);
+    return;
+  }
+
+  if (msg.type === 'backup:status') {
+    if (client.role !== 'desktop') {
+      sendError(client.ws, 'FORBIDDEN', 'Only desktop host can inspect backups.');
+      return;
+    }
+    sendJson(client.ws, { type: 'backup:status', status: backupEngine.getStatus() });
     return;
   }
 
@@ -1096,6 +1113,155 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       broadcastNotebookStatus();
       return;
     }
+
+    case 'backup:create': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can create backups.', msg.operationId);
+        return;
+      }
+      try {
+        const snap = backupEngine.createSnapshot({
+          notebookId: msg.notebookId,
+          activeDoc: doc,
+          reason: msg.reason,
+          uploadImmediately: msg.uploadImmediately,
+        });
+        if (msg.uploadImmediately) {
+          void backupEngine.processQueueTick({ forceAll: true, snapshotId: snap.snapshotId });
+        }
+        sendJson(client.ws, {
+          type: 'ack',
+          operationId: msg.operationId,
+          sequence: msg.sequence,
+          status: 'applied',
+          revision: doc.revision,
+          serverTimeMs: Date.now(),
+        });
+      } catch (err) {
+        sendError(
+          client.ws,
+          'INTERNAL_ERROR',
+          err instanceof Error ? err.message : 'Backup snapshot creation failed.',
+          msg.operationId,
+        );
+      }
+      return;
+    }
+
+    case 'backup:restore': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can restore backups.', msg.operationId);
+        return;
+      }
+      const result = backupEngine.restoreSnapshot({
+        snapshotId: msg.snapshotId,
+        mode: msg.mode,
+        includeAssets: msg.includeAssets,
+        activeDoc: doc,
+      });
+      sendJson(client.ws, {
+        type: 'backup:restore-result',
+        ok: result.ok,
+        snapshotId: result.snapshotId,
+        mode: result.mode,
+        preRestoreSnapshotId: result.preRestoreSnapshotId,
+        restoredNotebookId: result.restoredNotebookId,
+        error: result.error,
+      });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: result.ok ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+        reason: result.error ?? undefined,
+      });
+      if (result.ok) {
+        broadcastNotebookStatus();
+        if (result.mode === 'full' && result.restoredNotebookId === storage.getActiveNotebookId()) {
+          broadcast({
+            type: 'history:sync',
+            snapshot: doc.getSnapshot(),
+            serverTimeMs: Date.now(),
+          });
+        }
+      }
+      return;
+    }
+
+    case 'backup:prune': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can prune backups.', msg.operationId);
+        return;
+      }
+      backupEngine.pruneSnapshots(msg.notebookId);
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
+
+    case 'backup:policy-update': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can update backup policy.', msg.operationId);
+        return;
+      }
+      backupEngine.updatePolicy({
+        retention: msg.retention,
+        delayHours: msg.delayHours,
+        autoBackupEnabled: msg.autoBackupEnabled,
+        folderName: msg.folderName,
+      });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
+
+    case 'backup:drive-sync-now': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can sync backups.', msg.operationId);
+        return;
+      }
+      void backupEngine.processQueueTick({ forceAll: true, snapshotId: msg.snapshotId });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
+
+    case 'backup:drive-disconnect': {
+      if (client.role !== 'desktop') {
+        sendError(client.ws, 'FORBIDDEN', 'Only desktop host can disconnect Drive.', msg.operationId);
+        return;
+      }
+      backupEngine.disconnectDrive();
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: Date.now(),
+      });
+      return;
+    }
   }
 }
 
@@ -1148,7 +1314,7 @@ const server = http.createServer(async (req, res) => {
       res.end(
         JSON.stringify({
           ok: true,
-          phase: 3,
+          phase: 5,
           schemaVersion: doc.schemaVersion,
           protocolVersion: PROTOCOL_VERSION,
           revision: doc.revision,
@@ -1250,6 +1416,119 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'public, max-age=31536000, immutable',
       });
       fs.createReadStream(found.filePath).pipe(res);
+      return;
+    }
+
+    if (pathname === '/api/backup/status' && req.method === 'GET') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Backup endpoint is restricted to localhost.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(backupEngine.getStatus()));
+      return;
+    }
+
+    if (pathname === '/api/backup/drive/configure' && req.method === 'POST') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Drive configuration is restricted to localhost.' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > 64 * 1024) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload too large.' }));
+          return;
+        }
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        clientId?: string;
+        clientSecret?: string;
+        refreshToken?: string;
+        accountEmail?: string;
+      };
+      if (!body.clientId?.trim() || !body.refreshToken?.trim()) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'clientId and refreshToken are required.' }));
+        return;
+      }
+      const status = backupEngine.configureDrive({
+        clientId: body.clientId.trim(),
+        clientSecret: body.clientSecret?.trim() || undefined,
+        refreshToken: body.refreshToken.trim(),
+        accountEmail: body.accountEmail?.trim() || null,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, status }));
+      return;
+    }
+
+    if (pathname === '/api/backup/drive/remote-list' && req.method === 'GET') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Drive backup listing is restricted to localhost.' }));
+        return;
+      }
+      try {
+        const items = await backupEngine.listRemoteDriveBackups();
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, items }));
+      } catch (err) {
+        res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Drive unavailable' }));
+      }
+      return;
+    }
+
+    if (pathname === '/api/backup/drive/restore' && req.method === 'POST') {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Drive restore is restricted to localhost.' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        driveFileId?: string;
+        mode?: 'full' | 'selective';
+        includeAssets?: boolean;
+      };
+      if (!body.driveFileId?.trim()) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'driveFileId is required.' }));
+        return;
+      }
+      try {
+        const result = await backupEngine.restoreFromDrive({
+          driveFileId: body.driveFileId.trim(),
+          mode: body.mode === 'selective' ? 'selective' : 'full',
+          includeAssets: body.includeAssets ?? true,
+          activeDoc: doc,
+        });
+        if (result.ok) {
+          broadcastNotebookStatus();
+          if (result.mode === 'full' && result.restoredNotebookId === storage.getActiveNotebookId()) {
+            broadcast({
+              type: 'history:sync',
+              snapshot: doc.getSnapshot(),
+              serverTimeMs: Date.now(),
+            });
+          }
+        }
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Drive restore failed' }));
+      }
       return;
     }
 
@@ -1463,7 +1742,8 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     console.log(`\n[host] Shutting down (${sig}), compacting active notebook...`);
     try {
       storage.compactNotebook(doc);
-      storage.close();
+      backupEngine.stopScheduler();
+  storage.close();
     } catch (err) {
       console.error('[host] Error during shutdown compaction:', err);
     }

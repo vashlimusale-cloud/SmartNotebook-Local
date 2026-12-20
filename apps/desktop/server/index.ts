@@ -450,7 +450,17 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     return;
   }
 
-  if (msg.type === 'snapping:update') {
+  if (msg.type === 'frame:focus') {
+    doc.setFocusState(msg.frameId, msg.focusMaskEnabled);
+    broadcast({
+      type: 'frame:focus',
+      frameId: doc.getActiveFrameId(),
+      focusMaskEnabled: doc.isFocusMaskEnabled(),
+    });
+    return;
+  }
+
+    if (msg.type === 'snapping:update') {
     snappingSettings = msg.settings;
     broadcast({ type: 'snapping:sync', settings: snappingSettings }, client.sessionId);
     return;
@@ -847,7 +857,98 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       return;
     }
 
-    case 'layer:create': {
+    case 'frame:upsert': {
+      doc.upsertFrame(msg.frame);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      broadcastNotebookStatus();
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+    case 'frame:reorder': {
+      doc.reorderFrames(msg.orderedIds);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+    case 'frame:duplicate': {
+      const dup = doc.duplicateFrame(msg.frameId, msg.offsetX, msg.offsetY);
+      const now = Date.now();
+      if (dup) {
+        storage.recordDurableOp(doc, {
+          kind: 'snapshot',
+          revision: doc.revision,
+          ts: now,
+          state: doc.serialize(),
+        });
+        broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+        broadcastNotebookStatus();
+      }
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: dup ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+    case 'frame:delete': {
+      const removed = doc.deleteFrame(msg.frameId);
+      const now = Date.now();
+      if (removed) {
+        storage.recordDurableOp(doc, {
+          kind: 'snapshot',
+          revision: doc.revision,
+          ts: now,
+          state: doc.serialize(),
+        });
+        broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+        broadcastNotebookStatus();
+      }
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: removed ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      return;
+    }
+
+        case 'layer:create': {
       doc.createLayer(msg.name);
       const now = Date.now();
       storage.recordDurableOp(doc, {

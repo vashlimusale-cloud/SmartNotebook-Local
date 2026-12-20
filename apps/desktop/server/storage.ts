@@ -31,7 +31,7 @@ const EXT_TO_MIME: Record<string, SupportedImageMime> = {
 };
 
 export interface NotebookManifest {
-  schemaVersion: 1 | 2 | 3;
+  schemaVersion: 1 | 2 | 3 | 4;
   notebookId: string;
   title: string;
   createdAtMs: number;
@@ -41,6 +41,7 @@ export interface NotebookManifest {
   textCount?: number;
   imageCount?: number;
   shapeCount?: number;
+  frameCount?: number;
   layerCount?: number;
   background: CanvasBackground;
 }
@@ -279,6 +280,7 @@ export class NotebookStorage {
       textCount: doc.getTexts().length,
       imageCount: doc.getImages().length,
       shapeCount: doc.getShapes().length,
+      frameCount: doc.getFrames().length,
       layerCount: doc.getLayers().length,
       background: doc.background,
     };

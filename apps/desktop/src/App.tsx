@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   ChevronUp,
   ClipboardPaste,
@@ -11,6 +12,7 @@ import {
   Maximize2,
   Menu,
   QrCode,
+  Search,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -38,6 +40,9 @@ import {
   type ActiveTool,
   type BackupRetentionPolicy,
   type BackupStatusInfo,
+  type NotebookCoverStyle,
+  type PdfImportedPage,
+  type SearchHit,
   type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
@@ -67,7 +72,9 @@ import { PresentationOverlay } from './components/PresentationOverlay';
 import { InstrumentsOverlay } from './components/InstrumentsOverlay';
 import { LatencyHud } from './components/LatencyHud';
 import { LayersPanel } from './components/LayersPanel';
-import { NotebookMenu } from './components/NotebookMenu';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { LibraryModal } from './components/LibraryModal';
+import { PdfImportModal } from './components/PdfImportModal';
 import { PairingApprovalToast } from './components/PairingApprovalToast';
 import { PairingModal } from './components/PairingModal';
 import { BackupModal, type LastRestoreBanner } from './components/BackupModal';
@@ -148,6 +155,9 @@ export function App() {
   const [openDockTab, setOpenDockTab] = useState<DockTab>(null);
   const [showPairing, setShowPairing] = useState(false);
   const [showBackups, setShowBackups] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showPdfImport, setShowPdfImport] = useState(false);
+  const pendingSearchJumpRef = useRef<SearchHit | null>(null);
   const [backupStatus, setBackupStatus] = useState<BackupStatusInfo | null>(null);
   const [lastRestoreBanner, setLastRestoreBanner] = useState<LastRestoreBanner | null>(null);
   const [showHud, setShowHud] = useState(true);
@@ -393,11 +403,41 @@ export function App() {
             syncCommittedFromDoc();
             break;
 
-          case 'history:sync':
+          case 'history:sync': {
             docRef.current.loadSnapshot(msg.snapshot);
             activeInkRef.current?.clearAll();
             syncCommittedFromDoc();
+            const pendingHit = pendingSearchJumpRef.current;
+            if (pendingHit) {
+              pendingSearchJumpRef.current = null;
+              if (pendingHit.frameId) {
+                const target = docRef.current.getFrames().find((f) => f.id === pendingHit.frameId);
+                if (target) {
+                  const vw = window.innerWidth;
+                  const vh = window.innerHeight;
+                  const pad = 72;
+                  const zoom = clampZoom(
+                    Math.min((vw - pad * 2) / Math.max(1, target.width), (vh - pad * 2) / Math.max(1, target.height)),
+                  );
+                  setViewport({
+                    x: Math.round(vw / 2 - (target.x + target.width / 2) * zoom),
+                    y: Math.round(vh / 2 - (target.y + target.height / 2) * zoom),
+                    zoom,
+                  });
+                  setActiveFrameId(target.id);
+                  break;
+                }
+              }
+              if (typeof pendingHit.x === 'number' && typeof pendingHit.y === 'number') {
+                setViewport((prev) => ({
+                  ...prev,
+                  x: Math.round(window.innerWidth / 2 - pendingHit.x! * prev.zoom),
+                  y: Math.round(window.innerHeight / 2 - pendingHit.y! * prev.zoom),
+                }));
+              }
+            }
             break;
+          }
 
           case 'viewport:update':
             setPhoneFrames((prev) => {
@@ -1024,6 +1064,125 @@ export function App() {
   const connectedPhoneCount = pairingInfo?.connectedPhones.length ?? 0;
   const saveStatus = notebookStatus?.saveStatus ?? 'saved';
 
+  useEffect(() => {
+    const onSearchKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowSearch((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onSearchKey);
+    return () => window.removeEventListener('keydown', onSearchKey);
+  }, []);
+
+  const jumpToSearchHit = useCallback(
+    (hit: SearchHit) => {
+      if (hit.frameId) {
+        const target = docRef.current.getFrames().find((f) => f.id === hit.frameId);
+        if (target) {
+          fitViewportToFrame(target, 72);
+          setActiveFrameId(target.id);
+          return;
+        }
+      }
+      if (typeof hit.x === 'number' && typeof hit.y === 'number') {
+        setViewport((prev) => ({
+          ...prev,
+          x: Math.round(window.innerWidth / 2 - hit.x! * prev.zoom),
+          y: Math.round(window.innerHeight / 2 - hit.y! * prev.zoom),
+        }));
+      }
+    },
+    [fitViewportToFrame],
+  );
+
+  const handleSelectSearchHit = useCallback(
+    (hit: SearchHit) => {
+      const currentNbId = notebookStatus?.activeNotebook.id;
+      if (currentNbId && hit.notebookId === currentNbId) {
+        jumpToSearchHit(hit);
+      } else {
+        pendingSearchJumpRef.current = hit;
+        clientRef.current?.openNotebook(hit.notebookId);
+      }
+    },
+    [notebookStatus?.activeNotebook.id, jumpToSearchHit],
+  );
+
+  const handleUpdateNotebookMeta = useCallback(
+    (
+      notebookId: string,
+      updates: {
+        title?: string;
+        folderId?: string | null;
+        tags?: string[];
+        isFavorite?: boolean;
+        cover?: NotebookCoverStyle;
+      },
+    ) => {
+      clientRef.current?.sendQueued((env) => ({
+        type: 'notebook:update-meta',
+        ...env,
+        notebookId,
+        ...updates,
+      }));
+    },
+    [],
+  );
+
+  const handleArchiveNotebook = useCallback((notebookId: string, archived: boolean) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'notebook:archive',
+      ...env,
+      notebookId,
+      archived,
+    }));
+  }, []);
+
+  const handleTrashNotebook = useCallback((notebookId: string, trashed: boolean) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'notebook:trash',
+      ...env,
+      notebookId,
+      trashed,
+    }));
+  }, []);
+
+  const handleDeleteNotebookPermanent = useCallback((notebookId: string) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'notebook:delete-permanent',
+      ...env,
+      notebookId,
+    }));
+  }, []);
+
+  const handleCreateFolder = useCallback((name: string, color: string, icon: string) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'folder:create',
+      ...env,
+      name,
+      color,
+      icon,
+    }));
+  }, []);
+
+  const handleDeleteFolder = useCallback((folderId: string) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'folder:delete',
+      ...env,
+      folderId,
+    }));
+  }, []);
+
+  const handleImportPdfPages = useCallback((pdfName: string, pages: PdfImportedPage[]) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'pdf:import-pages',
+      ...env,
+      pdfName,
+      pages,
+    }));
+  }, []);
+
   const handleRequestBackupStatus = useCallback(() => {
     clientRef.current?.sendRaw({ type: 'backup:status' });
   }, []);
@@ -1291,6 +1450,26 @@ export function App() {
             <div className="top-actions">
               <button
                 type="button"
+                className={`pill-btn ${showNotebooks ? 'active' : ''}`}
+                onClick={() => setShowNotebooks(true)}
+                title="Notebook Library, Covers, Folders & Trash"
+              >
+                <BookOpen size={15} />
+                Library
+              </button>
+
+              <button
+                type="button"
+                className={`pill-btn ${showSearch ? 'active' : ''}`}
+                onClick={() => setShowSearch(true)}
+                title="Global Offline Search (Ctrl+K)"
+              >
+                <Search size={15} />
+                Search
+              </button>
+
+              <button
+                type="button"
                 className={`pill-btn ${showPageStrip ? 'active' : ''}`}
                 onClick={() => setShowPageStrip((v) => !v)}
                 title="Pages, Templates & Focus Mask"
@@ -1539,6 +1718,8 @@ export function App() {
         onOpenNotebooks={() => setShowNotebooks(true)}
         backupStatus={backupStatus}
         onOpenBackups={() => setShowBackups(true)}
+        onOpenSearch={() => setShowSearch(true)}
+        onOpenPdfImport={() => setShowPdfImport(true)}
         background={background}
         onBackgroundChange={handleBackgroundChange}
         inkStyle={inkStyle}
@@ -1558,14 +1739,32 @@ export function App() {
       />
 
       {showNotebooks && notebookStatus && (
-        <NotebookMenu
+        <LibraryModal
           status={notebookStatus}
           onCreate={(title) => clientRef.current?.createNotebook(title)}
           onOpen={(id) => clientRef.current?.openNotebook(id)}
-          onRename={(id, title) => clientRef.current?.renameNotebook(id, title)}
+          onUpdateMeta={handleUpdateNotebookMeta}
+          onArchive={handleArchiveNotebook}
+          onTrash={handleTrashNotebook}
+          onDeletePermanent={handleDeleteNotebookPermanent}
+          onCreateFolder={handleCreateFolder}
+          onDeleteFolder={handleDeleteFolder}
+          onOpenGlobalSearch={() => setShowSearch(true)}
           onClose={() => setShowNotebooks(false)}
         />
       )}
+
+      <GlobalSearchModal
+        open={showSearch}
+        onClose={() => setShowSearch(false)}
+        onSelectHit={handleSelectSearchHit}
+      />
+
+      <PdfImportModal
+        open={showPdfImport}
+        onClose={() => setShowPdfImport(false)}
+        onImportPages={handleImportPdfPages}
+      />
 
       <BackupModal
         open={showBackups}

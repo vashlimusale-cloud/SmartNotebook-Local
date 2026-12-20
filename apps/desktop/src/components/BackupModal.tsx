@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BackupRetentionPolicy, BackupStatusInfo } from '@smartnotebook/shared-protocol';
+import { getHostHttpOrigin } from '../lib/hostClient';
 
 interface RemoteDriveBackupItem {
   driveFileId: string;
@@ -135,7 +136,7 @@ export function BackupModal({
     setDriveBusy(true);
     setDriveMsg(null);
     try {
-      const res = await fetch('/api/backup/drive/configure', {
+      const res = await fetch(`${getHostHttpOrigin()}/api/backup/drive/configure`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -165,7 +166,7 @@ export function BackupModal({
     setDriveBusy(true);
     setDriveMsg(null);
     try {
-      const res = await fetch('/api/backup/drive/remote-list');
+      const res = await fetch(`${getHostHttpOrigin()}/api/backup/drive/remote-list`);
       const data = (await res.json()) as {
         ok?: boolean;
         items?: RemoteDriveBackupItem[];
@@ -188,7 +189,7 @@ export function BackupModal({
     setDriveBusy(true);
     setDriveMsg(null);
     try {
-      const res = await fetch('/api/backup/drive/restore', {
+      const res = await fetch(`${getHostHttpOrigin()}/api/backup/drive/restore`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ driveFileId, mode, includeAssets: true }),

@@ -9,6 +9,7 @@ import type {
   TextObject,
 } from '@smartnotebook/shared-protocol';
 import { exportNotebookToVectorPdf } from '../lib/pdfExport';
+import { getHostHttpOrigin } from '../lib/hostClient';
 
 export interface PdfExportModalProps {
   open: boolean;
@@ -73,7 +74,7 @@ export function PdfExportModal({
         includeBackgrounds,
         includeMeasurements,
         loadImageBytes: async (img) => {
-          const res = await fetch(`/api/assets/${img.notebookId}/${img.assetId}`);
+          const res = await fetch(`${getHostHttpOrigin()}/api/assets/${img.notebookId}/${img.assetId}`);
           if (!res.ok) return null;
           const buf = await res.arrayBuffer();
           return { bytes: new Uint8Array(buf), mimeType: img.mimeType };

@@ -2,6 +2,8 @@ import {
   Activity,
   BookOpen,
   Cloud,
+  FileUp,
+  Search,
   Compass,
   Grid3X3,
   Layers,
@@ -31,6 +33,8 @@ interface SidebarDrawerProps {
   onOpenNotebooks: () => void;
   backupStatus: BackupStatusInfo | null;
   onOpenBackups: () => void;
+  onOpenSearch: () => void;
+  onOpenPdfImport: () => void;
   background: CanvasBackground;
   onBackgroundChange: (bg: CanvasBackground) => void;
   inkStyle: InkStyle;
@@ -56,6 +60,8 @@ export function SidebarDrawer({
   onOpenNotebooks,
   backupStatus,
   onOpenBackups,
+  onOpenSearch,
+  onOpenPdfImport,
   background,
   onBackgroundChange,
   inkStyle,
@@ -83,7 +89,7 @@ export function SidebarDrawer({
         <div className="drawer-header">
           <div>
             <strong>SmartNotebook</strong>
-            <span className="drawer-sub">Phase 5</span>
+            <span className="drawer-sub">Phase 6</span>
           </div>
           <button type="button" className="hud-icon-btn" onClick={onClose} aria-label="Close menu">
             <X size={18} />
@@ -104,10 +110,39 @@ export function SidebarDrawer({
             }}
           >
             <span className="drawer-nb-name">
+              {notebookStatus?.activeNotebook.cover?.icon ? `${notebookStatus.activeNotebook.cover.icon} ` : ''}
               {notebookStatus?.activeNotebook.title ?? 'Loading…'}
             </span>
-            <span className="drawer-pill-tag">Manage</span>
+            <span className="drawer-pill-tag">Library</span>
           </button>
+          <div className="drawer-toggle-list" style={{ marginTop: 6 }}>
+            <button
+              type="button"
+              className="drawer-action-btn"
+              onClick={() => {
+                onClose();
+                onOpenSearch();
+              }}
+            >
+              <span className="drawer-row-icon">
+                <Search size={14} /> Global Search
+              </span>
+              <span className="drawer-pill-tag">Ctrl+K</span>
+            </button>
+            <button
+              type="button"
+              className="drawer-action-btn"
+              onClick={() => {
+                onClose();
+                onOpenPdfImport();
+              }}
+            >
+              <span className="drawer-row-icon">
+                <FileUp size={14} /> Import PDF
+              </span>
+              <span className="drawer-pill-tag">Offline</span>
+            </button>
+          </div>
         </section>
         {/* Phase 5: Safe Backup, Retention & Optional Drive Sync */}
         <section className="drawer-section">

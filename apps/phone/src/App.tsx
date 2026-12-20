@@ -46,6 +46,7 @@ import {
   type InstrumentsState,
   type InstrumentTransform,
   type LayerRecord,
+  type NotebookStatusInfo,
   type ShapeObject,
   type SnappingSettings,
   type StrokeRecord,
@@ -167,6 +168,7 @@ export function App() {
   const [doubleTapPanEnabled, setDoubleTapPanEnabled] = useState(false);
   const [fullBoardView, setFullBoardView] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [notebookStatus, setNotebookStatus] = useState<NotebookStatusInfo | null>(null);
   const [fullscreenChromeHidden, setFullscreenChromeHidden] = useState(false);
   const [textModal, setTextModal] = useState<{ x: number; y: number; text: string } | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
@@ -320,6 +322,7 @@ export function App() {
             break;
 
           case 'session:welcome': {
+            if (msg.notebook) setNotebookStatus(msg.notebook);
             backoffMsRef.current = BASE_RECONNECT_MS;
             sessionTokenRef.current = msg.sessionToken;
             pairingTokenRef.current = undefined;
@@ -454,6 +457,10 @@ export function App() {
           case 'canvas:background':
             docRef.current.setBackground(msg.background);
             syncCommittedFromDoc();
+            break;
+
+          case 'notebook:status':
+            setNotebookStatus(msg.notebook);
             break;
 
           case 'instruments:sync':
@@ -1345,6 +1352,13 @@ export function App() {
         open={showDrawer}
         onClose={() => setShowDrawer(false)}
         onImportImage={() => fileInputRef.current?.click()}
+        notebookStatus={notebookStatus}
+        onOpenNotebook={(notebookId) => {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'notebook:open', notebookId }));
+          }
+        }}
         layers={layers}
         activeLayerId={activeLayerId}
         onSelectActiveLayer={(layerId) => {

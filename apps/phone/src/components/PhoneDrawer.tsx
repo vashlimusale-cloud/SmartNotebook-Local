@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import {
+  BookOpen,
   Circle,
+  Star,
   Compass,
   Eye,
   EyeOff,
@@ -25,6 +27,7 @@ import type {
   InstrumentId,
   InstrumentsState,
   LayerRecord,
+  NotebookStatusInfo,
   SnappingSettings,
 } from '@smartnotebook/shared-protocol';
 
@@ -32,6 +35,8 @@ interface PhoneDrawerProps {
   open: boolean;
   onClose: () => void;
   onImportImage: () => void;
+  notebookStatus: NotebookStatusInfo | null;
+  onOpenNotebook: (notebookId: string) => void;
   layers: LayerRecord[];
   activeLayerId: string;
   onSelectActiveLayer: (layerId: string) => void;
@@ -59,6 +64,8 @@ export function PhoneDrawer({
   open,
   onClose,
   onImportImage,
+  notebookStatus,
+  onOpenNotebook,
   layers,
   activeLayerId,
   onSelectActiveLayer,
@@ -104,6 +111,42 @@ export function PhoneDrawer({
             <X size={18} />
           </button>
         </div>
+
+        {/* Phase 6: Lightweight Notebook & Favorites Switcher */}
+        {notebookStatus && (
+          <section className="pdrawer-sec">
+            <div className="pdrawer-label">
+              <BookOpen size={13} /> Notebooks &amp; Favorites
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 170, overflowY: 'auto' }}>
+              {notebookStatus.notebooks
+                .filter((nb) => !nb.deletedAtMs && !nb.archivedAtMs)
+                .sort((a, b) => Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite)) || b.lastOpenedAtMs - a.lastOpenedAtMs)
+                .map((nb) => (
+                  <button
+                    key={nb.id}
+                    type="button"
+                    className={`pdrawer-toggle-btn ${nb.isActive ? 'active' : ''}`}
+                    style={{ justifyContent: 'space-between' }}
+                    onClick={() => {
+                      onOpenNotebook(nb.id);
+                      onClose();
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {nb.cover?.icon ? `${nb.cover.icon} ` : '📘 '}
+                      {nb.title}
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                      {nb.isFavorite && <Star size={12} fill="currentColor" />}
+                      {nb.isActive ? 'Active' : ''}
+                    </span>
+                  </button>
+                ))}
+            </div>
+          </section>
+        )}
+
 
         {/* Image Import */}
         <section className="pdrawer-sec">

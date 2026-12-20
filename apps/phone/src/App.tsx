@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  FileText,
   Maximize,
   Menu,
   MousePointer2,
@@ -20,6 +23,7 @@ import {
   DEFAULT_LAYER_ID,
   DEFAULT_SNAPPING_SETTINGS,
   getToolDefaultOpacity,
+  isLargeBoxForPageSuggestion,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
@@ -33,6 +37,8 @@ import {
   type CanvasBackground,
   type ClientMessage,
   type DrawingTool,
+  type FrameObject,
+  type PageSizePreset,
   type ImageObject,
   type InkPoint,
   type InkStyle,
@@ -49,6 +55,7 @@ import {
 import { DockToolbar, type DockTab } from './components/DockToolbar';
 import { InstrumentsOverlay } from './components/InstrumentsOverlay';
 import { PhoneDrawer } from './components/PhoneDrawer';
+import { PhonePageSheet } from './components/PhonePageSheet';
 import { WritingPad, type PadActiveInkHandle } from './components/WritingPad';
 import {
   clearPersistedSessionToken,
@@ -127,6 +134,11 @@ export function App() {
   const [texts, setTexts] = useState<TextObject[]>([]);
   const [images, setImages] = useState<ImageObject[]>([]);
   const [shapes, setShapes] = useState<ShapeObject[]>([]);
+  const [frames, setFrames] = useState<FrameObject[]>([]);
+  const [activeFrameId, setActiveFrameId] = useState<string | null>(null);
+  const [focusMaskEnabled, setFocusMaskEnabled] = useState(false);
+  const [showPageSheet, setShowPageSheet] = useState(false);
+  const [boxToPageSuggestion, setBoxToPageSuggestion] = useState<ShapeObject | null>(null);
   const [instruments, setInstruments] = useState<InstrumentsState>(() =>
     createDefaultInstrumentsState(),
   );
@@ -165,6 +177,9 @@ export function App() {
     setTexts(docRef.current.getTexts());
     setImages(docRef.current.getImages());
     setShapes(docRef.current.getShapes());
+    setFrames(docRef.current.getFrames());
+    setActiveFrameId(docRef.current.getActiveFrameId());
+    setFocusMaskEnabled(docRef.current.isFocusMaskEnabled());
     setLayers(docRef.current.getLayers());
     setActiveLayerId(docRef.current.getActiveLayerId());
     setBackground(snap.background);
@@ -448,6 +463,25 @@ export function App() {
           case 'snapping:sync':
             setSnapping(msg.settings);
             break;
+          case 'frame:focus': {
+            docRef.current.setFocusState(msg.frameId, msg.focusMaskEnabled);
+            setActiveFrameId(msg.frameId);
+            setFocusMaskEnabled(msg.focusMaskEnabled);
+            if (msg.frameId) {
+              const target = docRef.current.getFrames().find((f) => f.id === msg.frameId);
+              if (target) {
+                const vw = window.innerWidth;
+                const vh = Math.max(240, window.innerHeight - 110);
+                const zoom = Math.max(0.25, Math.min(2.2, Math.min((vw - 24) / target.width, (vh - 24) / target.height)));
+                setViewport({
+                  x: vw * 0.5 - (target.x + target.width * 0.5) * zoom,
+                  y: vh * 0.5 - (target.y + target.height * 0.5) * zoom,
+                  zoom,
+                });
+              }
+            }
+            break;
+          }
 
           case 'history:sync':
             docRef.current.loadSnapshot(msg.snapshot);
@@ -725,9 +759,144 @@ export function App() {
       docRef.current.upsertShape(shape);
       syncCommittedFromDoc();
       queueAndSend({ type: 'shape:upsert', ...makeEnvelope(), shape });
+      if (isLargeBoxForPageSuggestion(shape, docRef.current.getFrames())) {
+        setBoxToPageSuggestion(shape);
+      }
     },
     [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
+
+  const sendFrameFocus = useCallback((frameId: string | null, mask?: boolean) => {
+    docRef.current.setFocusState(frameId, mask);
+    setActiveFrameId(docRef.current.getActiveFrameId());
+    setFocusMaskEnabled(docRef.current.isFocusMaskEnabled());
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'frame:focus',
+          frameId: docRef.current.getActiveFrameId(),
+          focusMaskEnabled: docRef.current.isFocusMaskEnabled(),
+        }),
+      );
+    }
+    if (frameId) {
+      const target = docRef.current.getFrames().find((f) => f.id === frameId);
+      if (target) {
+        const vw = window.innerWidth;
+        const vh = Math.max(240, window.innerHeight - 110);
+        const zoom = Math.max(0.25, Math.min(2.2, Math.min((vw - 24) / target.width, (vh - 24) / target.height)));
+        setViewport({
+          x: vw * 0.5 - (target.x + target.width * 0.5) * zoom,
+          y: vh * 0.5 - (target.y + target.height * 0.5) * zoom,
+          zoom,
+        });
+      }
+    }
+  }, []);
+
+  const handleCreateFrame = useCallback(
+    (opts: {
+      title: string;
+      sizePreset: PageSizePreset;
+      width: number;
+      height: number;
+      background: CanvasBackground;
+    }) => {
+      const existing = docRef.current.getFrames();
+      const x = existing.length > 0 ? Math.round(existing[existing.length - 1].x + existing[existing.length - 1].width + 80) : 80;
+      const y = existing.length > 0 ? Math.round(existing[existing.length - 1].y) : 80;
+      const frame: FrameObject = {
+        id: createOperationId(),
+        kind: 'frame',
+        title: opts.title,
+        order: existing.length,
+        x,
+        y,
+        width: opts.width,
+        height: opts.height,
+        sizePreset: opts.sizePreset,
+        background: opts.background,
+        createdAtMs: Date.now(),
+      };
+      docRef.current.upsertFrame(frame);
+      syncCommittedFromDoc();
+      queueAndSend({ type: 'frame:upsert', ...makeEnvelope(), frame });
+      sendFrameFocus(frame.id);
+    },
+    [makeEnvelope, queueAndSend, sendFrameFocus, syncCommittedFromDoc],
+  );
+
+  const handleUpdateFrame = useCallback(
+    (frame: FrameObject) => {
+      docRef.current.upsertFrame(frame);
+      syncCommittedFromDoc();
+      queueAndSend({ type: 'frame:upsert', ...makeEnvelope(), frame });
+    },
+    [makeEnvelope, queueAndSend, syncCommittedFromDoc],
+  );
+
+  const handleDuplicateFrame = useCallback(
+    (frameId: string) => {
+      const dup = docRef.current.duplicateFrame(frameId);
+      syncCommittedFromDoc();
+      queueAndSend({ type: 'frame:duplicate', ...makeEnvelope(), frameId });
+      if (dup) sendFrameFocus(dup.frame.id);
+    },
+    [makeEnvelope, queueAndSend, sendFrameFocus, syncCommittedFromDoc],
+  );
+
+  const handleReorderFrames = useCallback(
+    (orderedIds: string[]) => {
+      docRef.current.reorderFrames(orderedIds);
+      syncCommittedFromDoc();
+      queueAndSend({ type: 'frame:reorder', ...makeEnvelope(), orderedIds });
+    },
+    [makeEnvelope, queueAndSend, syncCommittedFromDoc],
+  );
+
+  const handleDeleteFrame = useCallback(
+    (frameId: string) => {
+      docRef.current.deleteFrame(frameId);
+      syncCommittedFromDoc();
+      queueAndSend({ type: 'frame:delete', ...makeEnvelope(), frameId });
+    },
+    [makeEnvelope, queueAndSend, syncCommittedFromDoc],
+  );
+
+  const handleConvertBoxToFrame = useCallback(() => {
+    if (!boxToPageSuggestion) return;
+    const box = boxToPageSuggestion;
+    setBoxToPageSuggestion(null);
+    const existing = docRef.current.getFrames();
+    const frame: FrameObject = {
+      id: createOperationId(),
+      kind: 'frame',
+      title: `Page ${existing.length + 1}`,
+      order: existing.length,
+      x: Math.round(box.x),
+      y: Math.round(box.y),
+      width: Math.round(box.width),
+      height: Math.round(box.height),
+      sizePreset: 'custom',
+      background,
+      createdAtMs: Date.now(),
+    };
+    docRef.current.upsertFrame(frame);
+    docRef.current.eraseObjects([], [box.id]);
+    syncCommittedFromDoc();
+    queueAndSend({ type: 'frame:upsert', ...makeEnvelope(), frame });
+    queueAndSend({ type: 'object:erase', ...makeEnvelope(), strokeIds: [], shapeIds: [box.id] });
+    sendFrameFocus(frame.id);
+  }, [background, boxToPageSuggestion, makeEnvelope, queueAndSend, sendFrameFocus, syncCommittedFromDoc]);
+
+  const stepRemotePage = (delta: -1 | 1) => {
+    const sorted = [...frames].sort((a, b) => a.order - b.order);
+    if (sorted.length === 0) return;
+    const cur = sorted.findIndex((f) => f.id === activeFrameId);
+    const next = Math.max(0, Math.min(sorted.length - 1, (cur >= 0 ? cur : 0) + delta));
+    sendFrameFocus(sorted[next].id);
+  };
 
   const handleAcceptShapeSuggestion = () => {
     if (!shapeSuggestion) return;
@@ -955,6 +1124,40 @@ export function App() {
           </div>
 
           <div className="pad-top-actions">
+            {frames.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => stepRemotePage(-1)}
+                  title="Previous Page (Remote)"
+                  aria-label="Previous page"
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => stepRemotePage(1)}
+                  title="Next Page (Remote)"
+                  aria-label="Next page"
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className={`mini-btn ${showPageSheet ? 'active' : ''}`}
+              onClick={() => {
+                setOpenDockTab(null);
+                setShowPageSheet(true);
+              }}
+              title="Pages & Remote"
+            >
+              <FileText size={13} />
+              <span>{frames.length > 0 ? frames.length : 'Pages'}</span>
+            </button>
             <button
               type="button"
               className={`mini-btn ${activeTool === 'pointer' ? 'active' : ''}`}
@@ -986,6 +1189,9 @@ export function App() {
           texts={texts}
           images={images}
           shapes={shapes}
+          frames={frames}
+          activeFrameId={activeFrameId}
+          focusMaskEnabled={focusMaskEnabled}
           layers={layers}
           activeLayerId={activeLayerId}
           background={background}
@@ -1081,7 +1287,20 @@ export function App() {
           </div>
         )}
 
-        {shapeSuggestion && !fullscreenChromeHidden && (
+        {boxToPageSuggestion && !fullscreenChromeHidden && (
+          <div className="pad-suggest-pill" style={{ top: shapeSuggestion ? 46 : 10 }}>
+            <FileText size={13} />
+            <span>Convert to Page Frame?</span>
+            <button type="button" className="pad-sug-ok" onClick={handleConvertBoxToFrame}>
+              Convert
+            </button>
+            <button type="button" onClick={() => setBoxToPageSuggestion(null)}>
+              Keep
+            </button>
+          </div>
+        )}
+
+                {shapeSuggestion && !fullscreenChromeHidden && (
           <div className="pad-suggest-pill">
             <Sparkles size={13} />
             <span>Convert to {shapeSuggestion.shape.shapeType}?</span>
@@ -1107,7 +1326,22 @@ export function App() {
         )}
       </main>
 
-      <PhoneDrawer
+      <PhonePageSheet
+        open={showPageSheet}
+        onClose={() => setShowPageSheet(false)}
+        frames={frames}
+        activeFrameId={activeFrameId}
+        focusMaskEnabled={focusMaskEnabled}
+        onSelectFrame={(id) => sendFrameFocus(id, id === null ? false : undefined)}
+        onToggleFocusMask={() => sendFrameFocus(activeFrameId, !focusMaskEnabled)}
+        onCreateFrame={handleCreateFrame}
+        onUpdateFrame={handleUpdateFrame}
+        onDuplicateFrame={handleDuplicateFrame}
+        onReorderFrames={handleReorderFrames}
+        onDeleteFrame={handleDeleteFrame}
+      />
+
+            <PhoneDrawer
         open={showDrawer}
         onClose={() => setShowDrawer(false)}
         onImportImage={() => fileInputRef.current?.click()}

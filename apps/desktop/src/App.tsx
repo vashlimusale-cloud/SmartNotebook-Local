@@ -4,6 +4,9 @@ import {
   ChevronUp,
   ClipboardPaste,
   Copy,
+  FileDown,
+  FileText,
+  Presentation,
   Maximize,
   Maximize2,
   Menu,
@@ -23,6 +26,7 @@ import {
   DEFAULT_LAYER_ID,
   DEFAULT_SNAPPING_SETTINGS,
   getToolDefaultOpacity,
+  isLargeBoxForPageSuggestion,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
@@ -35,6 +39,8 @@ import {
   type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
+  type FrameObject,
+  type PageSizePreset,
   type ImageObject,
   type InkPoint,
   type InkStyle,
@@ -53,6 +59,9 @@ import {
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
 import { DockToolbar, type DockTab } from './components/DockToolbar';
+import { PageStrip } from './components/PageStrip';
+import { PdfExportModal } from './components/PdfExportModal';
+import { PresentationOverlay } from './components/PresentationOverlay';
 import { InstrumentsOverlay } from './components/InstrumentsOverlay';
 import { LatencyHud } from './components/LatencyHud';
 import { LayersPanel } from './components/LayersPanel';
@@ -91,6 +100,16 @@ export function App() {
   const [texts, setTexts] = useState<TextObject[]>([]);
   const [images, setImages] = useState<ImageObject[]>([]);
   const [shapes, setShapes] = useState<ShapeObject[]>([]);
+  const [frames, setFrames] = useState<FrameObject[]>([]);
+  const [activeFrameId, setActiveFrameId] = useState<string | null>(null);
+  const [focusMaskEnabled, setFocusMaskEnabled] = useState(false);
+  const [showPageStrip, setShowPageStrip] = useState(false);
+  const [showPdfExport, setShowPdfExport] = useState(false);
+  const [presentationMode, setPresentationMode] = useState<{ active: boolean; bookMode: boolean }>({
+    active: false,
+    bookMode: false,
+  });
+  const [boxToPageSuggestion, setBoxToPageSuggestion] = useState<ShapeObject | null>(null);
   const [instruments, setInstruments] = useState<InstrumentsState>(() =>
     createDefaultInstrumentsState(),
   );
@@ -137,11 +156,25 @@ export function App() {
     setTexts(docRef.current.getTexts());
     setImages(docRef.current.getImages());
     setShapes(docRef.current.getShapes());
+    setFrames(docRef.current.getFrames());
+    setActiveFrameId(docRef.current.getActiveFrameId());
+    setFocusMaskEnabled(docRef.current.isFocusMaskEnabled());
     setLayers(docRef.current.getLayers());
     setActiveLayerId(docRef.current.getActiveLayerId());
     setBackground(snap.background);
     setCanUndo(snap.canUndo);
     setCanRedo(snap.canRedo);
+  }, []);
+
+  const fitViewportToFrame = useCallback((frame: FrameObject, pad = 64) => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const availW = Math.max(240, vw - pad * 2);
+    const availH = Math.max(240, vh - pad * 2);
+    const zoom = Math.max(0.25, Math.min(2.5, Math.min(availW / frame.width, availH / frame.height)));
+    const x = vw * 0.5 - (frame.x + frame.width * 0.5) * zoom;
+    const y = vh * 0.5 - (frame.y + frame.height * 0.5) * zoom;
+    setViewport({ x, y, zoom });
   }, []);
 
   const recordRemoteLatency = useCallback(
@@ -244,6 +277,16 @@ export function App() {
           case 'snapping:sync':
             setSnapping(msg.settings);
             break;
+          case 'frame:focus': {
+            docRef.current.setFocusState(msg.frameId, msg.focusMaskEnabled);
+            setActiveFrameId(msg.frameId);
+            setFocusMaskEnabled(msg.focusMaskEnabled);
+            if (msg.frameId) {
+              const target = docRef.current.getFrames().find((f) => f.id === msg.frameId);
+              if (target) fitViewportToFrame(target, 72);
+            }
+            break;
+          }
 
           case 'cursor:move':
             activeInkRef.current?.setRemoteCursor(msg.cursor);
@@ -618,9 +661,22 @@ export function App() {
       if (env) {
         clientRef.current?.sendRaw({ type: 'shape:upsert', ...env, shape });
       }
+      if (isLargeBoxForPageSuggestion(shape, docRef.current.getFrames())) {
+        setBoxToPageSuggestion(shape);
+      }
     },
     [syncCommittedFromDoc],
   );
+
+  useEffect(() => {
+    if (selectedIds.length === 1) {
+      const selShape = shapes.find((sh) => sh.id === selectedIds[0]);
+      if (selShape && isLargeBoxForPageSuggestion(selShape, frames)) {
+        setBoxToPageSuggestion(selShape);
+        return;
+      }
+    }
+  }, [selectedIds, shapes, frames]);
 
   const handleAcceptShapeSuggestion = () => {
     if (!shapeSuggestion) return;
@@ -764,7 +820,162 @@ export function App() {
     }
   };
 
-  const toggleFullscreen = async () => {
+  const sendFrameFocus = useCallback((frameId: string | null, mask?: boolean) => {
+    docRef.current.setFocusState(frameId, mask);
+    setActiveFrameId(docRef.current.getActiveFrameId());
+    setFocusMaskEnabled(docRef.current.isFocusMaskEnabled());
+    clientRef.current?.sendRaw({
+      type: 'frame:focus',
+      frameId: docRef.current.getActiveFrameId(),
+      focusMaskEnabled: docRef.current.isFocusMaskEnabled(),
+    });
+  }, []);
+
+  const handleSelectFrame = useCallback(
+    (frameId: string | null) => {
+      sendFrameFocus(frameId, frameId === null ? false : undefined);
+      if (frameId) {
+        const target = docRef.current.getFrames().find((f) => f.id === frameId);
+        if (target) fitViewportToFrame(target, 76);
+      }
+    },
+    [fitViewportToFrame, sendFrameFocus],
+  );
+
+  const handleCreateFrame = useCallback(
+    (opts: {
+      title: string;
+      sizePreset: PageSizePreset;
+      width: number;
+      height: number;
+      background: CanvasBackground;
+    }) => {
+      const existing = docRef.current.getFrames();
+      let x = 80;
+      let y = 80;
+      if (existing.length > 0) {
+        const last = existing[existing.length - 1];
+        x = Math.round(last.x + last.width + 80);
+        y = Math.round(last.y);
+      } else {
+        const centerWorldX = (window.innerWidth * 0.5 - viewport.x) / viewport.zoom;
+        const centerWorldY = (window.innerHeight * 0.5 - viewport.y) / viewport.zoom;
+        x = Math.round(centerWorldX - opts.width * 0.5);
+        y = Math.round(centerWorldY - opts.height * 0.5);
+      }
+      const frame: FrameObject = {
+        id: createOperationId(),
+        kind: 'frame',
+        title: opts.title,
+        order: existing.length,
+        x,
+        y,
+        width: opts.width,
+        height: opts.height,
+        sizePreset: opts.sizePreset,
+        background: opts.background,
+        createdAtMs: Date.now(),
+      };
+      docRef.current.upsertFrame(frame);
+      syncCommittedFromDoc();
+      clientRef.current?.sendQueued((env) => ({ type: 'frame:upsert', ...env, frame }));
+      sendFrameFocus(frame.id);
+      fitViewportToFrame(frame, 76);
+    },
+    [fitViewportToFrame, sendFrameFocus, syncCommittedFromDoc, viewport],
+  );
+
+  const handleUpdateFrame = useCallback(
+    (frame: FrameObject) => {
+      docRef.current.upsertFrame(frame);
+      syncCommittedFromDoc();
+      clientRef.current?.sendQueued((env) => ({ type: 'frame:upsert', ...env, frame }));
+    },
+    [syncCommittedFromDoc],
+  );
+
+  const handleDuplicateFrame = useCallback(
+    (frameId: string) => {
+      const dup = docRef.current.duplicateFrame(frameId);
+      syncCommittedFromDoc();
+      clientRef.current?.sendQueued((env) => ({ type: 'frame:duplicate', ...env, frameId }));
+      if (dup) {
+        sendFrameFocus(dup.frame.id);
+        fitViewportToFrame(dup.frame, 76);
+      }
+    },
+    [fitViewportToFrame, sendFrameFocus, syncCommittedFromDoc],
+  );
+
+  const handleReorderFrames = useCallback(
+    (orderedIds: string[]) => {
+      docRef.current.reorderFrames(orderedIds);
+      syncCommittedFromDoc();
+      clientRef.current?.sendQueued((env) => ({ type: 'frame:reorder', ...env, orderedIds }));
+    },
+    [syncCommittedFromDoc],
+  );
+
+  const handleDeleteFrame = useCallback(
+    (frameId: string) => {
+      docRef.current.deleteFrame(frameId);
+      syncCommittedFromDoc();
+      clientRef.current?.sendQueued((env) => ({ type: 'frame:delete', ...env, frameId }));
+    },
+    [syncCommittedFromDoc],
+  );
+
+  const handleConvertBoxToFrame = useCallback(() => {
+    if (!boxToPageSuggestion) return;
+    const box = boxToPageSuggestion;
+    setBoxToPageSuggestion(null);
+    const existing = docRef.current.getFrames();
+    const frame: FrameObject = {
+      id: createOperationId(),
+      kind: 'frame',
+      title: `Page ${existing.length + 1}`,
+      order: existing.length,
+      x: Math.round(box.x),
+      y: Math.round(box.y),
+      width: Math.round(box.width),
+      height: Math.round(box.height),
+      sizePreset: 'custom',
+      background: background,
+      createdAtMs: Date.now(),
+    };
+    docRef.current.upsertFrame(frame);
+    docRef.current.eraseObjects([], [box.id]);
+    syncCommittedFromDoc();
+    clientRef.current?.sendQueued((env) => ({ type: 'frame:upsert', ...env, frame }));
+    clientRef.current?.sendQueued((env) => ({
+      type: 'object:erase',
+      ...env,
+      strokeIds: [],
+      shapeIds: [box.id],
+    }));
+    sendFrameFocus(frame.id);
+  }, [background, boxToPageSuggestion, sendFrameFocus, syncCommittedFromDoc]);
+
+  const handleStartPresentation = useCallback(
+    (bookMode: boolean) => {
+      const sorted = docRef.current.getFrames();
+      if (sorted.length === 0) return;
+      const target = sorted.find((f) => f.id === activeFrameId) ?? sorted[0];
+      setShowPageStrip(false);
+      setOpenDockTab(null);
+      setPresentationMode({ active: true, bookMode });
+      sendFrameFocus(target.id, true);
+      fitViewportToFrame(target, 32);
+    },
+    [activeFrameId, fitViewportToFrame, sendFrameFocus],
+  );
+
+  const handleExitPresentation = useCallback(() => {
+    setPresentationMode({ active: false, bookMode: false });
+    sendFrameFocus(activeFrameId, false);
+  }, [activeFrameId, sendFrameFocus]);
+
+    const toggleFullscreen = async () => {
     const next = !fullscreenChromeHidden;
     setFullscreenChromeHidden(next);
     try {
@@ -812,6 +1023,12 @@ export function App() {
         texts={texts}
         images={images}
         shapes={shapes}
+        frames={frames}
+        activeFrameId={activeFrameId}
+        focusMaskEnabled={focusMaskEnabled}
+        presentationMode={presentationMode.active}
+        onSelectFrame={handleSelectFrame}
+        onUpdateFrame={handleUpdateFrame}
         layers={layers}
         activeLayerId={activeLayerId}
         background={background}
@@ -954,7 +1171,7 @@ export function App() {
         </button>
       )}
 
-      {!fullscreenChromeHidden && (
+      {!fullscreenChromeHidden && !presentationMode.active && (
         <>
           {/* Minimal Top Bar (secondary controls live cleanly inside ☰ Drawer) */}
           <header className="top-bar">
@@ -991,6 +1208,36 @@ export function App() {
             </div>
 
             <div className="top-actions">
+              <button
+                type="button"
+                className={`pill-btn ${showPageStrip ? 'active' : ''}`}
+                onClick={() => setShowPageStrip((v) => !v)}
+                title="Pages, Templates & Focus Mask"
+              >
+                <FileText size={15} />
+                Pages{frames.length > 0 ? ` (${frames.length})` : ''}
+              </button>
+
+              {frames.length > 0 && (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => handleStartPresentation(false)}
+                  title="Presentation / Slide View"
+                >
+                  <Presentation size={15} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => setShowPdfExport(true)}
+                title="Export Vector PDF"
+              >
+                <FileDown size={15} />
+              </button>
+
               <button
                 type="button"
                 className="pill-btn"
@@ -1138,7 +1385,73 @@ export function App() {
         }}
       />
 
-      <SidebarDrawer
+      {boxToPageSuggestion && !presentationMode.active && (
+        <div className="shape-suggest-pill" style={{ top: 112 }}>
+          <FileText size={14} />
+          <span>Convert box to Page Frame?</span>
+          <button type="button" className="sug-convert" onClick={handleConvertBoxToFrame}>
+            Convert
+          </button>
+          <button type="button" className="sug-dismiss" onClick={() => setBoxToPageSuggestion(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <PageStrip
+        open={showPageStrip && !presentationMode.active}
+        onClose={() => setShowPageStrip(false)}
+        frames={frames}
+        activeFrameId={activeFrameId}
+        focusMaskEnabled={focusMaskEnabled}
+        onSelectFrame={handleSelectFrame}
+        onToggleFocusMask={() => sendFrameFocus(activeFrameId, !focusMaskEnabled)}
+        onCreateFrame={handleCreateFrame}
+        onUpdateFrame={handleUpdateFrame}
+        onDuplicateFrame={handleDuplicateFrame}
+        onReorderFrames={handleReorderFrames}
+        onDeleteFrame={handleDeleteFrame}
+        onStartPresentation={handleStartPresentation}
+        onOpenPdfExport={() => setShowPdfExport(true)}
+      />
+
+      <PresentationOverlay
+        active={presentationMode.active}
+        bookMode={presentationMode.bookMode}
+        onToggleBookMode={() =>
+          setPresentationMode((prev) => ({ ...prev, bookMode: !prev.bookMode }))
+        }
+        frames={frames}
+        currentIndex={Math.max(
+          0,
+          [...frames]
+            .sort((a, b) => a.order - b.order)
+            .findIndex((f) => f.id === activeFrameId),
+        )}
+        onNavigate={(nextIdx) => {
+          const sorted = [...frames].sort((a, b) => a.order - b.order);
+          const target = sorted[nextIdx];
+          if (target) {
+            sendFrameFocus(target.id, true);
+            fitViewportToFrame(target, 32);
+          }
+        }}
+        onExit={handleExitPresentation}
+      />
+
+      <PdfExportModal
+        open={showPdfExport}
+        onClose={() => setShowPdfExport(false)}
+        notebookTitle={notebookStatus?.activeNotebook.title ?? 'SmartNotebook'}
+        frames={frames}
+        strokes={strokes}
+        shapes={shapes}
+        texts={texts}
+        images={images}
+        layers={layers}
+      />
+
+            <SidebarDrawer
         open={showDrawer}
         onClose={() => setShowDrawer(false)}
         notebookStatus={notebookStatus}

@@ -54,6 +54,7 @@ import {
   type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
+  type FrameObject,
   type ImageObject,
   type InkPoint,
   type InkStyle,
@@ -69,6 +70,7 @@ import {
   type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { FocusMaskOverlayLayer, FramesUnderlayLayer } from './FramesLayer';
 import { getHostHttpOrigin } from '../lib/hostClient';
 
 const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord }) {
@@ -376,6 +378,12 @@ export interface SmartboardCanvasProps {
   texts: TextObject[];
   images: ImageObject[];
   shapes: ShapeObject[];
+  frames?: FrameObject[];
+  activeFrameId?: string | null;
+  focusMaskEnabled?: boolean;
+  presentationMode?: boolean;
+  onSelectFrame?: (frameId: string) => void;
+  onUpdateFrame?: (frame: FrameObject) => void;
   layers: LayerRecord[];
   activeLayerId: string;
   background: CanvasBackground;
@@ -581,6 +589,12 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       texts,
       images,
       shapes,
+    frames = [],
+    activeFrameId = null,
+    focusMaskEnabled = false,
+    presentationMode = false,
+    onSelectFrame,
+    onUpdateFrame,
       layers,
       activeLayerId,
       background,
@@ -1397,6 +1411,16 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
             />
           </Layer>
 
+          <FramesUnderlayLayer
+            frames={frames}
+            activeFrameId={activeFrameId}
+            focusMaskEnabled={focusMaskEnabled}
+            presentationMode={presentationMode}
+            interactive={!presentationMode}
+            onSelectFrame={onSelectFrame}
+            onUpdateFrame={onUpdateFrame}
+          />
+
           {sortedLayers.map((layer) => {
             if (!layer.visible) return null;
             const layerImages = images.filter((img) => img.layerId === layer.id);
@@ -1463,7 +1487,13 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
             )}
           </Layer>
 
-          <Layer listening={false}>
+          <FocusMaskOverlayLayer
+            frames={frames}
+            activeFrameId={activeFrameId}
+            focusMaskEnabled={focusMaskEnabled}
+          />
+
+                    <Layer listening={false}>
             {phoneFrames.map((frame) => (
               <Group key={frame.sessionId} listening={false}>
                 <Rect

@@ -40,6 +40,7 @@ import {
   type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
+  type FrameObject,
   type ImageObject,
   type InkPoint,
   type InkStyle,
@@ -54,6 +55,7 @@ import {
   type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { FocusMaskOverlayLayer, FramesUnderlayLayer } from './FramesLayer';
 
 const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord }) {
   const points = useMemo(
@@ -352,6 +354,9 @@ export interface WritingPadProps {
   texts: TextObject[];
   images: ImageObject[];
   shapes: ShapeObject[];
+  frames?: FrameObject[];
+  activeFrameId?: string | null;
+  focusMaskEnabled?: boolean;
   layers: LayerRecord[];
   activeLayerId: string;
   background: CanvasBackground;
@@ -400,6 +405,9 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     texts,
     images,
     shapes,
+    frames = [],
+    activeFrameId = null,
+    focusMaskEnabled = false,
     layers,
     activeLayerId,
     background,
@@ -1478,6 +1486,12 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
             height={dims.height}
           />
         </Layer>
+        <FramesUnderlayLayer
+          frames={frames}
+          activeFrameId={activeFrameId}
+          focusMaskEnabled={focusMaskEnabled}
+          interactive={false}
+        />
         {sortedLayers.map((layer) => {
           if (!layer.visible) return null;
           const layerImages = images.filter((img) => img.layerId === layer.id);
@@ -1513,6 +1527,11 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
             </Layer>
           );
         })}
+        <FocusMaskOverlayLayer
+          frames={frames}
+          activeFrameId={activeFrameId}
+          focusMaskEnabled={focusMaskEnabled}
+        />
       </Stage>
       <canvas
         ref={overlayCanvasRef}

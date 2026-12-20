@@ -161,6 +161,17 @@ export class DesktopHostClient {
     return true;
   }
 
+  sendQueued(
+    build: (env: {
+      operationId: string;
+      sequence: number;
+      sentAtMs: number;
+      clockOffsetMs: number;
+    }) => ClientMessage,
+  ): boolean {
+    return this.sendRaw(build(this.nextOp()));
+  }
+
   regeneratePairing(selectedIp?: string): void {
     this.sendRaw({ type: 'pairing:regenerate', selectedIp });
   }

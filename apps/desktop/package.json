@@ -15,6 +15,7 @@
     "@smartnotebook/shared-protocol": "workspace:*",
     "konva": "^9.3.20",
     "lucide-react": "^0.487.0",
+    "pdf-lib": "^1.17.1",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

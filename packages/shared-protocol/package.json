@@ -18,6 +18,7 @@
   "dependencies": {
     "perfect-freehand": "^1.2.2",
     "rbush": "^4.0.1",
+    "simplify-js": "^1.2.4",
     "zod": "^3.24.2"
   },
   "devDependencies": {

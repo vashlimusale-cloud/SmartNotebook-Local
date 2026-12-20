@@ -1,6 +1,7 @@
 import { splitStrokeByCircle } from './areaErase.js';
 import {
   applyTransformToImage,
+  applyTransformToShape,
   applyTransformToStroke,
   applyTransformToText,
 } from './objectTransform.js';
@@ -17,6 +18,7 @@ import {
   type InkPoint,
   type InkStyle,
   type LayerRecord,
+  type ShapeObject,
   type StrokeRecord,
   type TextObject,
 } from './schemas.js';
@@ -40,16 +42,29 @@ export type HistoryEntry =
       image: ImageObject;
     }
   | {
+      kind: 'upsert-shape';
+      before: ShapeObject | null;
+      after: ShapeObject;
+    }
+  | {
+      kind: 'convert-stroke';
+      strokeIndex: number;
+      stroke: StrokeRecord;
+      shape: ShapeObject;
+    }
+  | {
       kind: 'delete-objects';
       strokes: Array<{ index: number; stroke: StrokeRecord }>;
       texts: Array<{ index: number; text: TextObject }>;
       images: Array<{ index: number; image: ImageObject }>;
+      shapes?: Array<{ index: number; shape: ShapeObject }>;
     }
   | {
       kind: 'duplicate-objects';
       strokes: StrokeRecord[];
       texts: TextObject[];
       images: ImageObject[];
+      shapes?: ShapeObject[];
     }
   | {
       kind: 'transform-objects';
@@ -59,6 +74,8 @@ export type HistoryEntry =
       afterTexts: TextObject[];
       beforeImages: ImageObject[];
       afterImages: ImageObject[];
+      beforeShapes?: ShapeObject[];
+      afterShapes?: ShapeObject[];
     }
   | {
       kind: 'layers';
@@ -75,6 +92,7 @@ export interface SerializedNotebookState {
   strokes: StrokeRecord[];
   texts?: TextObject[];
   images?: ImageObject[];
+  shapes?: ShapeObject[];
   layers?: LayerRecord[];
   activeLayerId?: string;
   undoStack: HistoryEntry[];
@@ -117,6 +135,13 @@ function cloneText(text: TextObject): TextObject {
 
 function cloneImage(image: ImageObject): ImageObject {
   return { ...image };
+}
+
+function cloneShape(shape: ShapeObject): ShapeObject {
+  return {
+    ...shape,
+    vertices: shape.vertices ? shape.vertices.map((v) => ({ ...v })) : undefined,
+  };
 }
 
 function cloneLayer(layer: LayerRecord): LayerRecord {
@@ -186,6 +211,12 @@ export function migrateDocumentState(raw: SerializedNotebookState): Required<Ser
       rotation: img.rotation ?? 0,
       layerId: img.layerId || fallbackLayerId,
     })),
+    shapes: (raw.shapes ?? []).map((sh) => ({
+      ...cloneShape(sh),
+      rotation: sh.rotation ?? 0,
+      opacity: sh.opacity ?? 1,
+      layerId: sh.layerId || fallbackLayerId,
+    })),
     layers,
     activeLayerId,
     undoStack: raw.undoStack ?? [],
@@ -208,6 +239,7 @@ export class NotebookDocument {
   private activeStrokes = new Map<string, StrokeRecord>();
   private texts: TextObject[] = [];
   private images: ImageObject[] = [];
+  private shapes: ShapeObject[] = [];
   private layers: LayerRecord[] = [createDefaultLayer()];
   private activeLayerId: string = DEFAULT_LAYER_ID;
   private undoStack: HistoryEntry[] = [];
@@ -502,6 +534,50 @@ export class NotebookDocument {
     return cloneImage(next);
   }
 
+  // ---------- Exact Geometric Shapes ----------
+
+  upsertShape(shape: ShapeObject): ShapeObject {
+    const idx = this.shapes.findIndex((s) => s.id === shape.id);
+    const before = idx >= 0 ? cloneShape(this.shapes[idx]) : null;
+    const after = cloneShape({
+      ...shape,
+      layerId: shape.layerId || this.activeLayerId,
+    });
+    if (idx >= 0) this.shapes[idx] = after;
+    else this.shapes.push(after);
+    this.pushUndo({ kind: 'upsert-shape', before, after: cloneShape(after) });
+    this.redoStack.length = 0;
+    this.revision += 1;
+    return cloneShape(after);
+  }
+
+  /**
+   * Atomically converts a raw stroke into an exact shape upon explicit user confirmation.
+   * One Undo restores the exact original raw stroke!
+   */
+  convertStrokeToShape(strokeId: string, shape: ShapeObject): boolean {
+    const idx = this.strokes.findIndex((s) => s.id === strokeId);
+    if (idx < 0) return false;
+    const original = cloneStroke(this.strokes[idx]);
+    if (!this.isLayerEditable(original.layerId)) return false;
+
+    const nextShape = cloneShape({
+      ...shape,
+      layerId: original.layerId ?? this.activeLayerId,
+    });
+    this.strokes.splice(idx, 1);
+    this.shapes.push(nextShape);
+    this.pushUndo({
+      kind: 'convert-stroke',
+      strokeIndex: idx,
+      stroke: original,
+      shape: cloneShape(nextShape),
+    });
+    this.redoStack.length = 0;
+    this.revision += 1;
+    return true;
+  }
+
   // ---------- Multi-Object Transform, Delete, Duplicate ----------
 
   transformObjects(ids: readonly string[], tx: AffineTransform): boolean {
@@ -512,6 +588,8 @@ export class NotebookDocument {
     const afterTexts: TextObject[] = [];
     const beforeImages: ImageObject[] = [];
     const afterImages: ImageObject[] = [];
+    const beforeShapes: ShapeObject[] = [];
+    const afterShapes: ShapeObject[] = [];
 
     this.strokes = this.strokes.map((s) => {
       if (!idSet.has(s.id) || !this.isLayerEditable(s.layerId)) return s;
@@ -537,10 +615,19 @@ export class NotebookDocument {
       return updated;
     });
 
+    this.shapes = this.shapes.map((sh) => {
+      if (!idSet.has(sh.id) || !this.isLayerEditable(sh.layerId)) return sh;
+      beforeShapes.push(cloneShape(sh));
+      const updated = applyTransformToShape(sh, tx);
+      afterShapes.push(cloneShape(updated));
+      return updated;
+    });
+
     if (
       beforeStrokes.length === 0 &&
       beforeTexts.length === 0 &&
-      beforeImages.length === 0
+      beforeImages.length === 0 &&
+      beforeShapes.length === 0
     ) {
       return false;
     }
@@ -553,6 +640,8 @@ export class NotebookDocument {
       afterTexts,
       beforeImages,
       afterImages,
+      beforeShapes,
+      afterShapes,
     });
     this.redoStack.length = 0;
     this.revision += 1;
@@ -564,6 +653,7 @@ export class NotebookDocument {
     const strokes: Array<{ index: number; stroke: StrokeRecord }> = [];
     const texts: Array<{ index: number; text: TextObject }> = [];
     const images: Array<{ index: number; image: ImageObject }> = [];
+    const shapes: Array<{ index: number; shape: ShapeObject }> = [];
 
     this.strokes = this.strokes.filter((s, i) => {
       if (idSet.has(s.id) && this.isLayerEditable(s.layerId)) {
@@ -586,12 +676,24 @@ export class NotebookDocument {
       }
       return true;
     });
+    this.shapes = this.shapes.filter((sh, i) => {
+      if (idSet.has(sh.id) && this.isLayerEditable(sh.layerId)) {
+        shapes.push({ index: i, shape: cloneShape(sh) });
+        return false;
+      }
+      return true;
+    });
 
-    if (strokes.length === 0 && texts.length === 0 && images.length === 0) {
+    if (
+      strokes.length === 0 &&
+      texts.length === 0 &&
+      images.length === 0 &&
+      shapes.length === 0
+    ) {
       return false;
     }
 
-    this.pushUndo({ kind: 'delete-objects', strokes, texts, images });
+    this.pushUndo({ kind: 'delete-objects', strokes, texts, images, shapes });
     this.redoStack.length = 0;
     this.revision += 1;
     return true;
@@ -607,6 +709,7 @@ export class NotebookDocument {
     const newStrokes: StrokeRecord[] = [];
     const newTexts: TextObject[] = [];
     const newImages: ImageObject[] = [];
+    const newShapes: ShapeObject[] = [];
     const newIds: string[] = [];
     const now = Date.now();
 
@@ -649,16 +752,32 @@ export class NotebookDocument {
       newIds.push(copy.id);
     }
 
+    for (const sh of this.shapes) {
+      if (!idSet.has(sh.id)) continue;
+      const copy: ShapeObject = {
+        ...cloneShape(sh),
+        id: createId(),
+        x: sh.x + offsetX,
+        y: sh.y + offsetY,
+        vertices: sh.vertices?.map((v) => ({ x: v.x + offsetX, y: v.y + offsetY })),
+        createdAtMs: now,
+      };
+      newShapes.push(copy);
+      newIds.push(copy.id);
+    }
+
     if (newIds.length === 0) return [];
 
     this.strokes.push(...newStrokes);
     this.texts.push(...newTexts);
     this.images.push(...newImages);
+    this.shapes.push(...newShapes);
     this.pushUndo({
       kind: 'duplicate-objects',
       strokes: newStrokes.map(cloneStroke),
       texts: newTexts.map(cloneText),
       images: newImages.map(cloneImage),
+      shapes: newShapes.map(cloneShape),
     });
     this.redoStack.length = 0;
     this.revision += 1;
@@ -716,6 +835,23 @@ export class NotebookDocument {
       case 'add-image':
         this.images = this.images.filter((img) => img.id !== entry.image.id);
         break;
+      case 'upsert-shape':
+        if (entry.before === null) {
+          this.shapes = this.shapes.filter((s) => s.id !== entry.after.id);
+        } else {
+          const idx = this.shapes.findIndex((s) => s.id === entry.before!.id);
+          if (idx >= 0) this.shapes[idx] = cloneShape(entry.before);
+          else this.shapes.push(cloneShape(entry.before));
+        }
+        break;
+      case 'convert-stroke':
+        this.shapes = this.shapes.filter((s) => s.id !== entry.shape.id);
+        this.strokes.splice(
+          Math.min(entry.strokeIndex, this.strokes.length),
+          0,
+          cloneStroke(entry.stroke),
+        );
+        break;
       case 'delete-objects': {
         for (const item of [...entry.strokes].sort((a, b) => a.index - b.index)) {
           this.strokes.splice(Math.min(item.index, this.strokes.length), 0, cloneStroke(item.stroke));
@@ -726,24 +862,31 @@ export class NotebookDocument {
         for (const item of [...entry.images].sort((a, b) => a.index - b.index)) {
           this.images.splice(Math.min(item.index, this.images.length), 0, cloneImage(item.image));
         }
+        for (const item of [...(entry.shapes ?? [])].sort((a, b) => a.index - b.index)) {
+          this.shapes.splice(Math.min(item.index, this.shapes.length), 0, cloneShape(item.shape));
+        }
         break;
       }
       case 'duplicate-objects': {
         const sIds = new Set(entry.strokes.map((s) => s.id));
         const tIds = new Set(entry.texts.map((t) => t.id));
         const iIds = new Set(entry.images.map((i) => i.id));
+        const shIds = new Set((entry.shapes ?? []).map((sh) => sh.id));
         this.strokes = this.strokes.filter((s) => !sIds.has(s.id));
         this.texts = this.texts.filter((t) => !tIds.has(t.id));
         this.images = this.images.filter((i) => !iIds.has(i.id));
+        this.shapes = this.shapes.filter((sh) => !shIds.has(sh.id));
         break;
       }
       case 'transform-objects': {
         const sMap = new Map(entry.beforeStrokes.map((s) => [s.id, s]));
         const tMap = new Map(entry.beforeTexts.map((t) => [t.id, t]));
         const iMap = new Map(entry.beforeImages.map((i) => [i.id, i]));
+        const shMap = new Map((entry.beforeShapes ?? []).map((sh) => [sh.id, sh]));
         this.strokes = this.strokes.map((s) => (sMap.has(s.id) ? cloneStroke(sMap.get(s.id)!) : s));
         this.texts = this.texts.map((t) => (tMap.has(t.id) ? cloneText(tMap.get(t.id)!) : t));
         this.images = this.images.map((i) => (iMap.has(i.id) ? cloneImage(iMap.get(i.id)!) : i));
+        this.shapes = this.shapes.map((sh) => (shMap.has(sh.id) ? cloneShape(shMap.get(sh.id)!) : sh));
         break;
       }
       case 'layers':
@@ -792,27 +935,44 @@ export class NotebookDocument {
           this.images.push(cloneImage(entry.image));
         }
         break;
+      case 'upsert-shape': {
+        const idx = this.shapes.findIndex((s) => s.id === entry.after.id);
+        if (idx >= 0) this.shapes[idx] = cloneShape(entry.after);
+        else this.shapes.push(cloneShape(entry.after));
+        break;
+      }
+      case 'convert-stroke':
+        this.strokes = this.strokes.filter((s) => s.id !== entry.stroke.id);
+        if (!this.shapes.some((s) => s.id === entry.shape.id)) {
+          this.shapes.push(cloneShape(entry.shape));
+        }
+        break;
       case 'delete-objects': {
         const sIds = new Set(entry.strokes.map((s) => s.stroke.id));
         const tIds = new Set(entry.texts.map((t) => t.text.id));
         const iIds = new Set(entry.images.map((i) => i.image.id));
+        const shIds = new Set((entry.shapes ?? []).map((sh) => sh.shape.id));
         this.strokes = this.strokes.filter((s) => !sIds.has(s.id));
         this.texts = this.texts.filter((t) => !tIds.has(t.id));
         this.images = this.images.filter((i) => !iIds.has(i.id));
+        this.shapes = this.shapes.filter((sh) => !shIds.has(sh.id));
         break;
       }
       case 'duplicate-objects':
         this.strokes.push(...entry.strokes.map(cloneStroke));
         this.texts.push(...entry.texts.map(cloneText));
         this.images.push(...entry.images.map(cloneImage));
+        this.shapes.push(...(entry.shapes ?? []).map(cloneShape));
         break;
       case 'transform-objects': {
         const sMap = new Map(entry.afterStrokes.map((s) => [s.id, s]));
         const tMap = new Map(entry.afterTexts.map((t) => [t.id, t]));
         const iMap = new Map(entry.afterImages.map((i) => [i.id, i]));
+        const shMap = new Map((entry.afterShapes ?? []).map((sh) => [sh.id, sh]));
         this.strokes = this.strokes.map((s) => (sMap.has(s.id) ? cloneStroke(sMap.get(s.id)!) : s));
         this.texts = this.texts.map((t) => (tMap.has(t.id) ? cloneText(tMap.get(t.id)!) : t));
         this.images = this.images.map((i) => (iMap.has(i.id) ? cloneImage(iMap.get(i.id)!) : i));
+        this.shapes = this.shapes.map((sh) => (shMap.has(sh.id) ? cloneShape(shMap.get(sh.id)!) : sh));
         break;
       }
       case 'layers':
@@ -877,6 +1037,10 @@ export class NotebookDocument {
     return this.images.map(cloneImage);
   }
 
+  getShapes(): ShapeObject[] {
+    return this.shapes.map(cloneShape);
+  }
+
   getHistoryLength(): number {
     return this.undoStack.length;
   }
@@ -889,6 +1053,7 @@ export class NotebookDocument {
       strokes: this.getAllStrokes(),
       texts: this.getTexts(),
       images: this.getImages(),
+      shapes: this.getShapes(),
       layers: this.getLayers(),
       activeLayerId: this.activeLayerId,
       canUndo: this.undoStack.length > 0,
@@ -927,6 +1092,10 @@ export class NotebookDocument {
       ...cloneImage(i),
       layerId: i.layerId || fallbackLayerId,
     }));
+    this.shapes = (snapshot.shapes ?? []).map((sh) => ({
+      ...cloneShape(sh),
+      layerId: sh.layerId || fallbackLayerId,
+    }));
   }
 
   serialize(): SerializedNotebookState {
@@ -937,6 +1106,7 @@ export class NotebookDocument {
       strokes: this.strokes.map(cloneStroke),
       texts: this.texts.map(cloneText),
       images: this.images.map(cloneImage),
+      shapes: this.shapes.map(cloneShape),
       layers: this.getLayers(),
       activeLayerId: this.activeLayerId,
       undoStack: this.undoStack,
@@ -953,6 +1123,7 @@ export class NotebookDocument {
     this.activeStrokes.clear();
     this.texts = migrated.texts;
     this.images = migrated.images;
+    this.shapes = migrated.shapes;
     this.layers = migrated.layers;
     this.activeLayerId = migrated.activeLayerId;
     this.undoStack = migrated.undoStack;

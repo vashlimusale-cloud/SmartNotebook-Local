@@ -1,13 +1,23 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1 as const;
-export const DOCUMENT_SCHEMA_VERSION = 2 as const;
+export const DOCUMENT_SCHEMA_VERSION = 3 as const;
 export const DEFAULT_LAYER_ID = 'layer-notes' as const;
 export const MAX_APPEND_BATCH_SIZE = 128;
 export const DEFAULT_WORLD_FRAME = { width: 1280, height: 720 } as const;
 
 export const ToolSchema = z.enum(['pen', 'pencil', 'highlighter']);
 export type DrawingTool = z.infer<typeof ToolSchema>;
+
+export const ShapeTypeSchema = z.enum([
+  'line',
+  'rectangle',
+  'square',
+  'circle',
+  'ellipse',
+  'polygon',
+]);
+export type ShapeType = z.infer<typeof ShapeTypeSchema>;
 
 export const ActiveToolSchema = z.enum([
   'pen',
@@ -19,6 +29,11 @@ export const ActiveToolSchema = z.enum([
   'text',
   'pointer',
   'pan',
+  'shape-line',
+  'shape-rect',
+  'shape-circle',
+  'shape-ellipse',
+  'shape-polygon',
 ]);
 export type ActiveTool = z.infer<typeof ActiveToolSchema>;
 
@@ -41,6 +56,11 @@ export const InkPointSchema = z.object({
   t: z.number().finite().optional(),
 });
 export type InkPoint = z.infer<typeof InkPointSchema>;
+
+export const Point2DSchema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite(),
+});
 
 export const CompactPointSchema = z.union([
   z.tuple([z.number().finite(), z.number().finite(), z.number().finite().min(0).max(1)]),
@@ -108,6 +128,65 @@ export const ImageObjectSchema = z.object({
 });
 export type ImageObject = z.infer<typeof ImageObjectSchema>;
 
+export const ShapeObjectSchema = z.object({
+  id: z.string().uuid(),
+  kind: z.literal('shape'),
+  shapeType: ShapeTypeSchema,
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().nonnegative().max(12000),
+  height: z.number().finite().nonnegative().max(12000),
+  vertices: z.array(Point2DSchema).optional(),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
+  strokeWidth: z.number().finite().positive().max(120),
+  fillColor: z
+    .string()
+    .regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/)
+    .nullable()
+    .optional(),
+  opacity: z.number().finite().min(0.05).max(1).default(1),
+  rotation: z.number().finite().default(0),
+  layerId: z.string().min(1),
+  createdAtMs: z.number().finite(),
+});
+export type ShapeObject = z.infer<typeof ShapeObjectSchema>;
+
+export const InstrumentIdSchema = z.enum([
+  'ruler',
+  'protractor',
+  'compass',
+  'setSquare45',
+  'setSquare3060',
+]);
+export type InstrumentId = z.infer<typeof InstrumentIdSchema>;
+
+export const InstrumentTransformSchema = z.object({
+  visible: z.boolean(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  size: z.number().finite().positive().max(2400),
+  angleDeg: z.number().finite(),
+});
+export type InstrumentTransform = z.infer<typeof InstrumentTransformSchema>;
+
+export const InstrumentsStateSchema = z.object({
+  ruler: InstrumentTransformSchema,
+  protractor: InstrumentTransformSchema,
+  compass: InstrumentTransformSchema,
+  setSquare45: InstrumentTransformSchema,
+  setSquare3060: InstrumentTransformSchema,
+});
+export type InstrumentsState = z.infer<typeof InstrumentsStateSchema>;
+
+export const SnappingSettingsSchema = z.object({
+  gridSnap: z.boolean(),
+  gridStep: z.number().finite().positive().max(256),
+  angleSnap: z.boolean(),
+  angleStepDeg: z.number().finite().positive().max(90),
+  smartShapeSuggest: z.boolean(),
+});
+export type SnappingSettings = z.infer<typeof SnappingSettingsSchema>;
+
 export const AffineTransformSchema = z.object({
   dx: z.number().finite(),
   dy: z.number().finite(),
@@ -154,6 +233,7 @@ export const DocumentSnapshotSchema = z.object({
   strokes: z.array(StrokeSchema),
   texts: z.array(TextObjectSchema).optional(),
   images: z.array(ImageObjectSchema).optional(),
+  shapes: z.array(ShapeObjectSchema).optional(),
   layers: z.array(LayerSchema).optional(),
   activeLayerId: z.string().min(1).optional(),
   canUndo: z.boolean(),
@@ -286,6 +366,30 @@ export const ImageAddSchema = z.object({
   image: ImageObjectSchema,
 });
 
+export const ShapeUpsertSchema = z.object({
+  type: z.literal('shape:upsert'),
+  ...OperationEnvelope,
+  shape: ShapeObjectSchema,
+});
+
+export const ShapeConvertStrokeSchema = z.object({
+  type: z.literal('shape:convert-stroke'),
+  ...OperationEnvelope,
+  strokeId: z.string().uuid(),
+  shape: ShapeObjectSchema,
+});
+
+export const InstrumentUpdateSchema = z.object({
+  type: z.literal('instrument:update'),
+  instrumentId: InstrumentIdSchema,
+  state: InstrumentTransformSchema,
+});
+
+export const SnappingUpdateSchema = z.object({
+  type: z.literal('snapping:update'),
+  settings: SnappingSettingsSchema,
+});
+
 export const LayerCreateSchema = z.object({
   type: z.literal('layer:create'),
   ...OperationEnvelope,
@@ -409,6 +513,10 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   ObjectDuplicateSchema,
   TextUpsertSchema,
   ImageAddSchema,
+  ShapeUpsertSchema,
+  ShapeConvertStrokeSchema,
+  InstrumentUpdateSchema,
+  SnappingUpdateSchema,
   LayerCreateSchema,
   LayerUpdateSchema,
   LayerReorderSchema,
@@ -493,6 +601,8 @@ export const SessionWelcomeSchema = z.object({
   snapshot: DocumentSnapshotSchema,
   pairing: PairingInfoSchema.optional(),
   notebook: NotebookStatusInfoSchema.optional(),
+  instruments: InstrumentsStateSchema.optional(),
+  snapping: SnappingSettingsSchema.optional(),
 });
 
 export const PairingPendingSchema = z.object({
@@ -544,6 +654,14 @@ export const ServerObjectDuplicateAppliedSchema = z.object({
   newIds: z.array(z.string().uuid()),
   snapshot: DocumentSnapshotSchema,
   serverTimeMs: z.number().finite(),
+});
+export const ServerInstrumentsSyncSchema = z.object({
+  type: z.literal('instruments:sync'),
+  instruments: InstrumentsStateSchema,
+});
+export const ServerSnappingSyncSchema = z.object({
+  type: z.literal('snapping:sync'),
+  settings: SnappingSettingsSchema,
 });
 export const ServerHistoryUndoSchema = HistoryUndoSchema.extend(ServerMeta);
 export const ServerHistoryRedoSchema = HistoryRedoSchema.extend(ServerMeta);
@@ -599,6 +717,8 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
   ServerObjectEraseSchema,
   ServerObjectEraseAreaAppliedSchema,
   ServerObjectDuplicateAppliedSchema,
+  ServerInstrumentsSyncSchema,
+  ServerSnappingSyncSchema,
   ServerHistoryUndoSchema,
   ServerHistoryRedoSchema,
   ServerCanvasBackgroundSchema,

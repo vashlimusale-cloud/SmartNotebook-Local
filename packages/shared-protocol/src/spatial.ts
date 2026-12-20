@@ -1,13 +1,14 @@
 import RBush from 'rbush';
 import {
   getImageBBox,
+  getShapeBBox,
   getStrokeBBox,
   getTextBBox,
   type BBox,
 } from './objectTransform.js';
-import type { ImageObject, StrokeRecord, TextObject } from './schemas.js';
+import type { ImageObject, ShapeObject, StrokeRecord, TextObject } from './schemas.js';
 
-export type SelectableKind = 'stroke' | 'text' | 'image';
+export type SelectableKind = 'stroke' | 'text' | 'image' | 'shape';
 
 export interface SpatialItem extends BBox {
   id: string;
@@ -20,9 +21,6 @@ export interface Point2D {
   y: number;
 }
 
-/**
- * Standard ray-casting point-in-polygon check.
- */
 export function isPointInPolygon(px: number, py: number, polygon: readonly Point2D[]): boolean {
   if (polygon.length < 3) return false;
   let inside = false;
@@ -56,25 +54,23 @@ function getPolygonBBox(polygon: readonly Point2D[]): BBox | null {
 
 /**
  * High-speed R-tree spatial index backed by `rbush` (MIT)
- * for instant lasso selection, marquee selection, and point hit-testing
- * even with thousands of strokes, texts, and images.
+ * covering strokes, text boxes, images, and exact geometric shapes.
  */
 export class SpatialIndex {
   private readonly tree = new RBush<SpatialItem>();
   private readonly strokeMap = new Map<string, StrokeRecord>();
-  private readonly textMap = new Map<string, TextObject>();
-  private readonly imageMap = new Map<string, ImageObject>();
+  private readonly shapeMap = new Map<string, ShapeObject>();
 
   rebuild(
     strokes: readonly StrokeRecord[],
     texts: readonly TextObject[],
     images: readonly ImageObject[],
     defaultLayerId = 'layer-notes',
+    shapes: readonly ShapeObject[] = [],
   ): void {
     this.tree.clear();
     this.strokeMap.clear();
-    this.textMap.clear();
-    this.imageMap.clear();
+    this.shapeMap.clear();
 
     const items: SpatialItem[] = [];
     for (const s of strokes) {
@@ -84,14 +80,17 @@ export class SpatialIndex {
       items.push({ ...b, id: s.id, kind: 'stroke', layerId: s.layerId ?? defaultLayerId });
     }
     for (const t of texts) {
-      this.textMap.set(t.id, t);
       const b = getTextBBox(t);
       items.push({ ...b, id: t.id, kind: 'text', layerId: t.layerId });
     }
     for (const img of images) {
-      this.imageMap.set(img.id, img);
       const b = getImageBBox(img);
       items.push({ ...b, id: img.id, kind: 'image', layerId: img.layerId });
+    }
+    for (const sh of shapes) {
+      this.shapeMap.set(sh.id, sh);
+      const b = getShapeBBox(sh);
+      items.push({ ...b, id: sh.id, kind: 'shape', layerId: sh.layerId });
     }
 
     if (items.length > 0) {
@@ -112,11 +111,6 @@ export class SpatialIndex {
     );
   }
 
-  /**
-   * Broad-phase R-tree query followed by exact point-in-polygon narrow phase.
-   * Strokes match if any vertex is inside the lasso loop; texts/images match if
-   * their center or any corner lies inside the lasso loop.
-   */
   queryLasso(polygon: readonly Point2D[], allowedLayerIds?: ReadonlySet<string>): SpatialItem[] {
     const polyBox = getPolygonBBox(polygon);
     if (!polyBox || polygon.length < 3) return [];
@@ -128,7 +122,6 @@ export class SpatialIndex {
       if (item.kind === 'stroke') {
         const s = this.strokeMap.get(item.id);
         if (!s) continue;
-        // Sample stroke points densely for accurate selection
         let inside = false;
         for (const pt of s.points) {
           if (isPointInPolygon(pt.x, pt.y, polygon)) {
@@ -137,6 +130,18 @@ export class SpatialIndex {
           }
         }
         if (inside) hits.push(item);
+      } else if (item.kind === 'shape') {
+        const sh = this.shapeMap.get(item.id);
+        const testPts = sh?.vertices && sh.vertices.length > 0
+          ? sh.vertices
+          : [
+              { x: (item.minX + item.maxX) * 0.5, y: (item.minY + item.maxY) * 0.5 },
+              { x: item.minX, y: item.minY },
+              { x: item.maxX, y: item.minY },
+              { x: item.maxX, y: item.maxY },
+              { x: item.minX, y: item.maxY },
+            ];
+        if (testPts.some((p) => isPointInPolygon(p.x, p.y, polygon))) hits.push(item);
       } else {
         const cx = (item.minX + item.maxX) * 0.5;
         const cy = (item.minY + item.maxY) * 0.5;
@@ -147,9 +152,7 @@ export class SpatialIndex {
           { x: item.maxX, y: item.maxY },
           { x: item.minX, y: item.maxY },
         ];
-        if (testPts.some((p) => isPointInPolygon(p.x, p.y, polygon))) {
-          hits.push(item);
-        }
+        if (testPts.some((p) => isPointInPolygon(p.x, p.y, polygon))) hits.push(item);
       }
     }
 

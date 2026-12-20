@@ -7,3 +7,4 @@ export * from './batching.js';
 export * from './areaErase.js';
 export * from './objectTransform.js';
 export * from './spatial.js';
+export * from './geometry.js';

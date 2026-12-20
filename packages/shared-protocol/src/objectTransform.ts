@@ -2,6 +2,7 @@ import type {
   AffineTransform,
   ImageObject,
   InkPoint,
+  ShapeObject,
   StrokeRecord,
   TextObject,
 } from './schemas.js';
@@ -64,6 +65,43 @@ export function applyTransformToImage(img: ImageObject, tx: AffineTransform): Im
     width: Math.max(20, img.width * Math.abs(tx.scaleX)),
     height: Math.max(20, img.height * Math.abs(tx.scaleY)),
     rotation: (img.rotation ?? 0) + tx.rotationDeg,
+  };
+}
+
+export function applyTransformToShape(shape: ShapeObject, tx: AffineTransform): ShapeObject {
+  const avgScale = (Math.abs(tx.scaleX) + Math.abs(tx.scaleY)) * 0.5;
+  if (shape.vertices && shape.vertices.length > 0) {
+    const verts = shape.vertices.map((v) => applyTransformToXY(v.x, v.y, tx));
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const v of verts) {
+      if (v.x < minX) minX = v.x;
+      if (v.y < minY) minY = v.y;
+      if (v.x > maxX) maxX = v.x;
+      if (v.y > maxY) maxY = v.y;
+    }
+    return {
+      ...shape,
+      x: minX,
+      y: minY,
+      width: Math.max(0, maxX - minX),
+      height: Math.max(0, maxY - minY),
+      vertices: verts,
+      strokeWidth: Math.max(0.75, Math.min(120, shape.strokeWidth * avgScale)),
+    };
+  }
+
+  const origin = applyTransformToXY(shape.x, shape.y, tx);
+  return {
+    ...shape,
+    x: origin.x,
+    y: origin.y,
+    width: Math.max(4, shape.width * Math.abs(tx.scaleX)),
+    height: Math.max(4, shape.height * Math.abs(tx.scaleY)),
+    rotation: (shape.rotation ?? 0) + tx.rotationDeg,
+    strokeWidth: Math.max(0.75, Math.min(120, shape.strokeWidth * avgScale)),
   };
 }
 
@@ -139,6 +177,25 @@ export function getTextBBox(text: TextObject): BBox {
 
 export function getImageBBox(img: ImageObject): BBox {
   return getRotatedRectBounds(img.x, img.y, img.width, img.height, img.rotation ?? 0);
+}
+
+export function getShapeBBox(shape: ShapeObject): BBox {
+  const pad = shape.strokeWidth * 0.6;
+  if (shape.vertices && shape.vertices.length > 0) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const v of shape.vertices) {
+      if (v.x < minX) minX = v.x;
+      if (v.y < minY) minY = v.y;
+      if (v.x > maxX) maxX = v.x;
+      if (v.y > maxY) maxY = v.y;
+    }
+    return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
+  }
+  const b = getRotatedRectBounds(shape.x, shape.y, shape.width, shape.height, shape.rotation ?? 0);
+  return { minX: b.minX - pad, minY: b.minY - pad, maxX: b.maxX + pad, maxY: b.maxY + pad };
 }
 
 export function unionBBoxes(boxes: readonly BBox[]): BBox | null {

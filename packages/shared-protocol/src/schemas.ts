@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1 as const;
-export const DOCUMENT_SCHEMA_VERSION = 3 as const;
+export const DOCUMENT_SCHEMA_VERSION = 4 as const;
 export const DEFAULT_LAYER_ID = 'layer-notes' as const;
 export const MAX_APPEND_BATCH_SIZE = 128;
 export const DEFAULT_WORLD_FRAME = { width: 1280, height: 720 } as const;
@@ -48,6 +48,34 @@ export type InkStyle = z.infer<typeof InkStyleSchema>;
 
 export const BackgroundSchema = z.enum(['plain', 'ruled', 'graph']);
 export type CanvasBackground = z.infer<typeof BackgroundSchema>;
+
+export const PageSizePresetSchema = z.enum(['a4', 'a5', 'custom']);
+export type PageSizePreset = z.infer<typeof PageSizePresetSchema>;
+
+/** Calibrated at 50 world units = 1 cm (matching Phase 3.5 Ruler). */
+export const PAGE_SIZE_PRESETS: Record<
+  PageSizePreset,
+  { width: number; height: number; label: string }
+> = {
+  a4: { width: 1050, height: 1485, label: 'A4 (21 × 29.7 cm)' },
+  a5: { width: 740, height: 1050, label: 'A5 (14.8 × 21 cm)' },
+  custom: { width: 1200, height: 800, label: 'Custom (24 × 16 cm)' },
+};
+
+export const FrameObjectSchema = z.object({
+  id: z.string().uuid(),
+  kind: z.literal('frame'),
+  title: z.string().trim().min(1).max(80),
+  order: z.number().int().nonnegative(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().positive().max(20000),
+  height: z.number().finite().positive().max(20000),
+  sizePreset: PageSizePresetSchema.default('a4'),
+  background: BackgroundSchema.default('plain'),
+  createdAtMs: z.number().finite(),
+});
+export type FrameObject = z.infer<typeof FrameObjectSchema>;
 
 export const ClientRoleSchema = z.enum(['desktop', 'phone']);
 export type ClientRole = z.infer<typeof ClientRoleSchema>;
@@ -246,6 +274,9 @@ export const DocumentSnapshotSchema = z.object({
   texts: z.array(TextObjectSchema).optional(),
   images: z.array(ImageObjectSchema).optional(),
   shapes: z.array(ShapeObjectSchema).optional(),
+  frames: z.array(FrameObjectSchema).optional(),
+  activeFrameId: z.string().uuid().nullable().optional(),
+  focusMaskEnabled: z.boolean().optional(),
   layers: z.array(LayerSchema).optional(),
   activeLayerId: z.string().min(1).optional(),
   canUndo: z.boolean(),
@@ -403,6 +434,38 @@ export const SnappingUpdateSchema = z.object({
   settings: SnappingSettingsSchema,
 });
 
+export const FrameUpsertSchema = z.object({
+  type: z.literal('frame:upsert'),
+  ...OperationEnvelope,
+  frame: FrameObjectSchema,
+});
+
+export const FrameReorderSchema = z.object({
+  type: z.literal('frame:reorder'),
+  ...OperationEnvelope,
+  orderedIds: z.array(z.string().uuid()).min(1).max(500),
+});
+
+export const FrameDuplicateSchema = z.object({
+  type: z.literal('frame:duplicate'),
+  ...OperationEnvelope,
+  frameId: z.string().uuid(),
+  offsetX: z.number().finite().optional(),
+  offsetY: z.number().finite().optional(),
+});
+
+export const FrameDeleteSchema = z.object({
+  type: z.literal('frame:delete'),
+  ...OperationEnvelope,
+  frameId: z.string().uuid(),
+});
+
+export const FrameFocusSchema = z.object({
+  type: z.literal('frame:focus'),
+  frameId: z.string().uuid().nullable(),
+  focusMaskEnabled: z.boolean().optional(),
+});
+
 export const LayerCreateSchema = z.object({
   type: z.literal('layer:create'),
   ...OperationEnvelope,
@@ -530,6 +593,11 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   ShapeConvertStrokeSchema,
   InstrumentUpdateSchema,
   SnappingUpdateSchema,
+  FrameUpsertSchema,
+  FrameReorderSchema,
+  FrameDuplicateSchema,
+  FrameDeleteSchema,
+  FrameFocusSchema,
   LayerCreateSchema,
   LayerUpdateSchema,
   LayerReorderSchema,
@@ -677,6 +745,11 @@ export const ServerSnappingSyncSchema = z.object({
   type: z.literal('snapping:sync'),
   settings: SnappingSettingsSchema,
 });
+export const ServerFrameFocusSchema = z.object({
+  type: z.literal('frame:focus'),
+  frameId: z.string().uuid().nullable(),
+  focusMaskEnabled: z.boolean(),
+});
 export const ServerHistoryUndoSchema = HistoryUndoSchema.extend(ServerMeta);
 export const ServerHistoryRedoSchema = HistoryRedoSchema.extend(ServerMeta);
 export const ServerCanvasBackgroundSchema = CanvasBackgroundSchema.extend(ServerMeta);
@@ -733,6 +806,7 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
   ServerObjectDuplicateAppliedSchema,
   ServerInstrumentsSyncSchema,
   ServerSnappingSyncSchema,
+  ServerFrameFocusSchema,
   ServerHistoryUndoSchema,
   ServerHistoryRedoSchema,
   ServerCanvasBackgroundSchema,

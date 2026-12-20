@@ -15,6 +15,7 @@ import {
   type ClientRole,
   type DocumentSnapshot,
   type DrawingTool,
+  type FrameObject,
   type ImageObject,
   type InkPoint,
   type InkStyle,
@@ -89,6 +90,34 @@ export type HistoryEntry =
       afterLayers: LayerRecord[];
       beforeActiveLayerId: string;
       afterActiveLayerId: string;
+    }
+  | {
+      kind: 'upsert-frame';
+      before: FrameObject | null;
+      after: FrameObject;
+    }
+  | {
+      kind: 'reorder-frames';
+      beforeFrames: FrameObject[];
+      afterFrames: FrameObject[];
+    }
+  | {
+      kind: 'delete-frame';
+      frame: FrameObject;
+      beforeFrames: FrameObject[];
+      afterFrames: FrameObject[];
+      beforeActiveFrameId: string | null;
+      afterActiveFrameId: string | null;
+    }
+  | {
+      kind: 'duplicate-frame';
+      frame: FrameObject;
+      beforeFrames: FrameObject[];
+      afterFrames: FrameObject[];
+      strokes: StrokeRecord[];
+      texts: TextObject[];
+      images: ImageObject[];
+      shapes: ShapeObject[];
     };
 
 export interface SerializedNotebookState {
@@ -99,6 +128,9 @@ export interface SerializedNotebookState {
   texts?: TextObject[];
   images?: ImageObject[];
   shapes?: ShapeObject[];
+  frames?: FrameObject[];
+  activeFrameId?: string | null;
+  focusMaskEnabled?: boolean;
   layers?: LayerRecord[];
   activeLayerId?: string;
   undoStack: HistoryEntry[];
@@ -158,6 +190,16 @@ function cloneShape(shape: ShapeObject): ShapeObject {
 
 function cloneLayer(layer: LayerRecord): LayerRecord {
   return { ...layer };
+}
+
+function cloneFrame(frame: FrameObject): FrameObject {
+  return { ...frame };
+}
+
+function normalizeFrameOrder(frames: FrameObject[]): FrameObject[] {
+  return [...frames]
+    .sort((a, b) => a.order - b.order)
+    .map((f, idx) => ({ ...cloneFrame(f), order: idx }));
 }
 
 function estimateHistoryEntryPoints(entry: HistoryEntry): number {
@@ -244,6 +286,19 @@ export function migrateDocumentState(raw: SerializedNotebookState): Required<Ser
       opacity: sh.opacity ?? 1,
       layerId: sh.layerId || fallbackLayerId,
     })),
+    frames: normalizeFrameOrder(
+      (raw.frames ?? []).map((f, idx) => ({
+        ...cloneFrame(f),
+        order: typeof f.order === 'number' ? f.order : idx,
+        sizePreset: f.sizePreset ?? 'a4',
+        background: f.background ?? 'plain',
+      })),
+    ),
+    activeFrameId:
+      raw.activeFrameId && (raw.frames ?? []).some((f) => f.id === raw.activeFrameId)
+        ? raw.activeFrameId
+        : null,
+    focusMaskEnabled: Boolean(raw.focusMaskEnabled),
     layers,
     activeLayerId,
     undoStack: raw.undoStack ?? [],
@@ -267,10 +322,242 @@ export class NotebookDocument {
   private texts: TextObject[] = [];
   private images: ImageObject[] = [];
   private shapes: ShapeObject[] = [];
+  private frames: FrameObject[] = [];
+  private activeFrameId: string | null = null;
+  private focusMaskEnabled = false;
   private layers: LayerRecord[] = [createDefaultLayer()];
   private activeLayerId: string = DEFAULT_LAYER_ID;
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
+
+  // ---------- Phase 4: Page Frames & Focus Mask ----------
+
+  getFrames(): FrameObject[] {
+    return this.frames.map(cloneFrame).sort((a, b) => a.order - b.order);
+  }
+
+  getActiveFrameId(): string | null {
+    return this.activeFrameId;
+  }
+
+  isFocusMaskEnabled(): boolean {
+    return this.focusMaskEnabled;
+  }
+
+  setFocusState(frameId: string | null, focusMaskEnabled?: boolean): void {
+    if (frameId === null) {
+      this.activeFrameId = null;
+    } else if (this.frames.some((f) => f.id === frameId)) {
+      this.activeFrameId = frameId;
+    }
+    if (typeof focusMaskEnabled === 'boolean') {
+      this.focusMaskEnabled = focusMaskEnabled;
+    }
+  }
+
+  upsertFrame(frame: FrameObject): FrameObject {
+    const idx = this.frames.findIndex((f) => f.id === frame.id);
+    const before = idx >= 0 ? cloneFrame(this.frames[idx]) : null;
+    const nextFrame: FrameObject = {
+      ...cloneFrame(frame),
+      order: before ? frame.order : Math.min(frame.order, this.frames.length),
+      sizePreset: frame.sizePreset ?? 'a4',
+      background: frame.background ?? 'plain',
+    };
+    if (idx >= 0) {
+      this.frames[idx] = nextFrame;
+    } else {
+      this.frames.push(nextFrame);
+    }
+    this.frames = normalizeFrameOrder(this.frames);
+    const saved = this.frames.find((f) => f.id === frame.id) ?? nextFrame;
+    this.pushUndo({
+      kind: 'upsert-frame',
+      before,
+      after: cloneFrame(saved),
+    });
+    this.redoStack = [];
+    this.revision += 1;
+    return cloneFrame(saved);
+  }
+
+  reorderFrames(orderedIds: string[]): boolean {
+    if (this.frames.length <= 1) return false;
+    const beforeFrames = this.getFrames();
+    const byId = new Map(this.frames.map((f) => [f.id, f]));
+    const reordered: FrameObject[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedIds) {
+      const f = byId.get(id);
+      if (f && !seen.has(id)) {
+        seen.add(id);
+        reordered.push(cloneFrame(f));
+      }
+    }
+    for (const f of beforeFrames) {
+      if (!seen.has(f.id)) reordered.push(cloneFrame(f));
+    }
+    const afterFrames = reordered.map((f, idx) => ({ ...f, order: idx }));
+    const changed = afterFrames.some((f, i) => beforeFrames[i]?.id !== f.id);
+    if (!changed) return false;
+    this.frames = afterFrames;
+    this.pushUndo({
+      kind: 'reorder-frames',
+      beforeFrames,
+      afterFrames: afterFrames.map(cloneFrame),
+    });
+    this.redoStack = [];
+    this.revision += 1;
+    return true;
+  }
+
+  deleteFrame(frameId: string): FrameObject | null {
+    const idx = this.frames.findIndex((f) => f.id === frameId);
+    if (idx < 0) return null;
+    const beforeFrames = this.getFrames();
+    const beforeActiveFrameId = this.activeFrameId;
+    const removed = cloneFrame(this.frames[idx]);
+    const remaining = this.frames.filter((f) => f.id !== frameId);
+    const afterFrames = normalizeFrameOrder(remaining);
+    this.frames = afterFrames;
+    if (this.activeFrameId === frameId) {
+      this.activeFrameId = afterFrames[Math.min(idx, afterFrames.length - 1)]?.id ?? null;
+    }
+    this.pushUndo({
+      kind: 'delete-frame',
+      frame: removed,
+      beforeFrames,
+      afterFrames: afterFrames.map(cloneFrame),
+      beforeActiveFrameId,
+      afterActiveFrameId: this.activeFrameId,
+    });
+    this.redoStack = [];
+    this.revision += 1;
+    return removed;
+  }
+
+  duplicateFrame(
+    frameId: string,
+    offsetX?: number,
+    offsetY = 0,
+    createId: () => string = createOperationId,
+  ): { frame: FrameObject; newObjectIds: string[] } | null {
+    const src = this.frames.find((f) => f.id === frameId);
+    if (!src) return null;
+    const beforeFrames = this.getFrames();
+    const dx = offsetX ?? src.width + 64;
+    const dy = offsetY;
+
+    const newFrame: FrameObject = {
+      ...cloneFrame(src),
+      id: createId(),
+      title: `${src.title} Copy`.slice(0, 80),
+      order: src.order + 1,
+      x: src.x + dx,
+      y: src.y + dy,
+      createdAtMs: Date.now(),
+    };
+
+    const inFrame = (cx: number, cy: number) =>
+      cx >= src.x && cx <= src.x + src.width && cy >= src.y && cy <= src.y + src.height;
+
+    const newStrokes: StrokeRecord[] = [];
+    const newTexts: TextObject[] = [];
+    const newImages: ImageObject[] = [];
+    const newShapes: ShapeObject[] = [];
+    const newObjectIds: string[] = [newFrame.id];
+
+    for (const s of this.strokes) {
+      if (s.points.length === 0) continue;
+      let sx = 0;
+      let sy = 0;
+      for (const pt of s.points) {
+        sx += pt.x;
+        sy += pt.y;
+      }
+      if (inFrame(sx / s.points.length, sy / s.points.length)) {
+        const copy: StrokeRecord = {
+          ...cloneStroke(s),
+          id: createId(),
+          points: s.points.map((pt) => ({ ...pt, x: pt.x + dx, y: pt.y + dy })),
+          createdAtMs: Date.now(),
+        };
+        newStrokes.push(copy);
+        newObjectIds.push(copy.id);
+      }
+    }
+
+    for (const t of this.texts) {
+      if (inFrame(t.x + t.width * 0.5, t.y + t.fontSize * 0.5)) {
+        const copy: TextObject = {
+          ...cloneText(t),
+          id: createId(),
+          x: t.x + dx,
+          y: t.y + dy,
+          createdAtMs: Date.now(),
+        };
+        newTexts.push(copy);
+        newObjectIds.push(copy.id);
+      }
+    }
+
+    for (const img of this.images) {
+      if (inFrame(img.x + img.width * 0.5, img.y + img.height * 0.5)) {
+        const copy: ImageObject = {
+          ...cloneImage(img),
+          id: createId(),
+          x: img.x + dx,
+          y: img.y + dy,
+          createdAtMs: Date.now(),
+        };
+        newImages.push(copy);
+        newObjectIds.push(copy.id);
+      }
+    }
+
+    for (const sh of this.shapes) {
+      if (inFrame(sh.x + sh.width * 0.5, sh.y + sh.height * 0.5)) {
+        const copy: ShapeObject = {
+          ...cloneShape(sh),
+          id: createId(),
+          x: sh.x + dx,
+          y: sh.y + dy,
+          vertices: sh.vertices?.map((v) => ({ x: v.x + dx, y: v.y + dy })),
+          createdAtMs: Date.now(),
+        };
+        newShapes.push(copy);
+        newObjectIds.push(copy.id);
+      }
+    }
+
+    // Insert newFrame right after src in order
+    const nextList = beforeFrames.slice();
+    const insertAt = nextList.findIndex((f) => f.id === src.id) + 1;
+    nextList.splice(insertAt, 0, newFrame);
+    const afterFrames = nextList.map((f, idx) => ({ ...cloneFrame(f), order: idx }));
+    const savedFrame = afterFrames.find((f) => f.id === newFrame.id)!;
+
+    this.frames = afterFrames;
+    this.strokes.push(...newStrokes);
+    this.texts.push(...newTexts);
+    this.images.push(...newImages);
+    this.shapes.push(...newShapes);
+    this.activeFrameId = savedFrame.id;
+
+    this.pushUndo({
+      kind: 'duplicate-frame',
+      frame: cloneFrame(savedFrame),
+      beforeFrames,
+      afterFrames: afterFrames.map(cloneFrame),
+      strokes: newStrokes.map(cloneStroke),
+      texts: newTexts.map(cloneText),
+      images: newImages.map(cloneImage),
+      shapes: newShapes.map(cloneShape),
+    });
+    this.redoStack = [];
+    this.revision += 1;
+    return { frame: cloneFrame(savedFrame), newObjectIds };
+  }
 
   // ---------- Layers ----------
 
@@ -982,6 +1269,37 @@ export class NotebookDocument {
         this.layers = entry.beforeLayers.map(cloneLayer);
         this.activeLayerId = entry.beforeActiveLayerId;
         break;
+      case 'upsert-frame':
+        if (entry.before) {
+          const idx = this.frames.findIndex((f) => f.id === entry.after.id);
+          if (idx >= 0) this.frames[idx] = cloneFrame(entry.before);
+          else this.frames.push(cloneFrame(entry.before));
+          this.frames = normalizeFrameOrder(this.frames);
+        } else {
+          this.frames = normalizeFrameOrder(this.frames.filter((f) => f.id !== entry.after.id));
+          if (this.activeFrameId === entry.after.id) this.activeFrameId = null;
+        }
+        break;
+      case 'reorder-frames':
+        this.frames = entry.beforeFrames.map(cloneFrame);
+        break;
+      case 'delete-frame':
+        this.frames = entry.beforeFrames.map(cloneFrame);
+        this.activeFrameId = entry.beforeActiveFrameId;
+        break;
+      case 'duplicate-frame': {
+        this.frames = entry.beforeFrames.map(cloneFrame);
+        const sIds = new Set(entry.strokes.map((st) => st.id));
+        const tIds = new Set(entry.texts.map((t) => t.id));
+        const iIds = new Set(entry.images.map((i) => i.id));
+        const shIds = new Set(entry.shapes.map((sh) => sh.id));
+        this.strokes = this.strokes.filter((st) => !sIds.has(st.id));
+        this.texts = this.texts.filter((t) => !tIds.has(t.id));
+        this.images = this.images.filter((i) => !iIds.has(i.id));
+        this.shapes = this.shapes.filter((sh) => !shIds.has(sh.id));
+        if (this.activeFrameId === entry.frame.id) this.activeFrameId = null;
+        break;
+      }
     }
 
     this.redoStack.push(entry);
@@ -1076,6 +1394,27 @@ export class NotebookDocument {
         this.layers = entry.afterLayers.map(cloneLayer);
         this.activeLayerId = entry.afterActiveLayerId;
         break;
+      case 'upsert-frame': {
+        const idx = this.frames.findIndex((f) => f.id === entry.after.id);
+        if (idx >= 0) this.frames[idx] = cloneFrame(entry.after);
+        else this.frames.push(cloneFrame(entry.after));
+        this.frames = normalizeFrameOrder(this.frames);
+        break;
+      }
+      case 'reorder-frames':
+        this.frames = entry.afterFrames.map(cloneFrame);
+        break;
+      case 'delete-frame':
+        this.frames = entry.afterFrames.map(cloneFrame);
+        this.activeFrameId = entry.afterActiveFrameId;
+        break;
+      case 'duplicate-frame':
+        this.frames = entry.afterFrames.map(cloneFrame);
+        this.strokes.push(...entry.strokes.map(cloneStroke));
+        this.texts.push(...entry.texts.map(cloneText));
+        this.images.push(...entry.images.map(cloneImage));
+        this.shapes.push(...entry.shapes.map(cloneShape));
+        break;
     }
 
     this.undoStack.push(entry);
@@ -1151,6 +1490,9 @@ export class NotebookDocument {
       texts: this.getTexts(),
       images: this.getImages(),
       shapes: this.getShapes(),
+      frames: this.getFrames(),
+      activeFrameId: this.activeFrameId,
+      focusMaskEnabled: this.focusMaskEnabled,
       layers: this.getLayers(),
       activeLayerId: this.activeLayerId,
       canUndo: this.undoStack.length > 0,
@@ -1193,6 +1535,12 @@ export class NotebookDocument {
       ...cloneShape(sh),
       layerId: sh.layerId || fallbackLayerId,
     }));
+    this.frames = normalizeFrameOrder(snapshot.frames ?? []);
+    this.activeFrameId =
+      snapshot.activeFrameId && this.frames.some((f) => f.id === snapshot.activeFrameId)
+        ? snapshot.activeFrameId
+        : null;
+    this.focusMaskEnabled = Boolean(snapshot.focusMaskEnabled);
   }
 
   serialize(): SerializedNotebookState {
@@ -1204,6 +1552,9 @@ export class NotebookDocument {
       texts: this.texts.map(cloneText),
       images: this.images.map(cloneImage),
       shapes: this.shapes.map(cloneShape),
+      frames: this.getFrames(),
+      activeFrameId: this.activeFrameId,
+      focusMaskEnabled: this.focusMaskEnabled,
       layers: this.getLayers(),
       activeLayerId: this.activeLayerId,
       undoStack: this.undoStack,
@@ -1221,6 +1572,9 @@ export class NotebookDocument {
     this.texts = migrated.texts;
     this.images = migrated.images;
     this.shapes = migrated.shapes;
+    this.frames = migrated.frames;
+    this.activeFrameId = migrated.activeFrameId;
+    this.focusMaskEnabled = migrated.focusMaskEnabled;
     this.layers = migrated.layers;
     this.activeLayerId = migrated.activeLayerId;
     this.undoStack = migrated.undoStack;

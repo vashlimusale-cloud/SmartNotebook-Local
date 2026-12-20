@@ -923,3 +923,47 @@ export function recognizeShape(
   // Low confidence -> preserve raw ink untouched!
   return { kind: 'none', confidence: Math.max(ellipseConfidence, rectConfidence), shape: null };
 }
+
+
+// ---------- Phase 4: Page Frame Helpers & Suggested Box Detection ----------
+
+export interface RectBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Returns true if a drawn or selected rectangle/square is large enough to suggest
+ * converting into an ordered Page Frame without overlapping an existing frame.
+ */
+export function isLargeBoxForPageSuggestion(
+  shape: ShapeObject,
+  existingFrames: ReadonlyArray<RectBounds> = [],
+): boolean {
+  if (shape.shapeType !== 'rectangle' && shape.shapeType !== 'square') return false;
+  if (shape.width < 260 || shape.height < 200) return false;
+  // Avoid re-suggesting if an existing frame already covers nearly the same box
+  for (const f of existingFrames) {
+    const ix1 = Math.max(shape.x, f.x);
+    const iy1 = Math.max(shape.y, f.y);
+    const ix2 = Math.min(shape.x + shape.width, f.x + f.width);
+    const iy2 = Math.min(shape.y + shape.height, f.y + f.height);
+    if (ix2 > ix1 && iy2 > iy1) {
+      const interArea = (ix2 - ix1) * (iy2 - iy1);
+      const shapeArea = shape.width * shape.height;
+      if (interArea / shapeArea > 0.7) return false;
+    }
+  }
+  return true;
+}
+
+export function rectsIntersect(a: RectBounds, b: RectBounds): boolean {
+  return (
+    a.x <= b.x + b.width &&
+    a.x + a.width >= b.x &&
+    a.y <= b.y + b.height &&
+    a.y + a.height >= b.y
+  );
+}

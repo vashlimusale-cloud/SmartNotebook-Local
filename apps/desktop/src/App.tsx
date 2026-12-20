@@ -36,6 +36,8 @@ import {
   worldToScreen,
   zoomAroundScreenPoint,
   type ActiveTool,
+  type BackupRetentionPolicy,
+  type BackupStatusInfo,
   type AffineTransform,
   type CanvasBackground,
   type DrawingTool,
@@ -68,6 +70,7 @@ import { LayersPanel } from './components/LayersPanel';
 import { NotebookMenu } from './components/NotebookMenu';
 import { PairingApprovalToast } from './components/PairingApprovalToast';
 import { PairingModal } from './components/PairingModal';
+import { BackupModal, type LastRestoreBanner } from './components/BackupModal';
 import { SidebarDrawer } from './components/SidebarDrawer';
 import { SmartboardCanvas, type ActiveInkHandle } from './components/SmartboardCanvas';
 import { DesktopHostClient, uploadImageAsset, type ConnectionState } from './lib/hostClient';
@@ -144,6 +147,9 @@ export function App() {
   const [showDrawer, setShowDrawer] = useState(false);
   const [openDockTab, setOpenDockTab] = useState<DockTab>(null);
   const [showPairing, setShowPairing] = useState(false);
+  const [showBackups, setShowBackups] = useState(false);
+  const [backupStatus, setBackupStatus] = useState<BackupStatusInfo | null>(null);
+  const [lastRestoreBanner, setLastRestoreBanner] = useState<LastRestoreBanner | null>(null);
   const [showHud, setShowHud] = useState(true);
   const prevConnectedCountRef = useRef(0);
   const [fullscreenChromeHidden, setFullscreenChromeHidden] = useState(false);
@@ -268,6 +274,21 @@ export function App() {
 
           case 'notebook:status':
             setNotebookStatus(msg.notebook);
+            break;
+
+          case 'backup:status':
+            setBackupStatus(msg.status);
+            break;
+
+          case 'backup:restore-result':
+            setLastRestoreBanner({
+              ok: msg.ok,
+              snapshotId: msg.snapshotId,
+              mode: msg.mode,
+              preRestoreSnapshotId: msg.preRestoreSnapshotId,
+              restoredNotebookId: msg.restoredNotebookId,
+              error: msg.error,
+            });
             break;
 
           case 'instruments:sync':
@@ -1003,6 +1024,66 @@ export function App() {
   const connectedPhoneCount = pairingInfo?.connectedPhones.length ?? 0;
   const saveStatus = notebookStatus?.saveStatus ?? 'saved';
 
+  const handleRequestBackupStatus = useCallback(() => {
+    clientRef.current?.sendRaw({ type: 'backup:status' });
+  }, []);
+
+  const handleCreateBackup = useCallback((uploadImmediately: boolean) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'backup:create',
+      ...env,
+      reason: 'manual',
+      uploadImmediately,
+    }));
+  }, []);
+
+  const handleRestoreBackup = useCallback((snapshotId: string, mode: 'full' | 'selective') => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'backup:restore',
+      ...env,
+      snapshotId,
+      mode,
+      includeAssets: true,
+    }));
+  }, []);
+
+  const handlePruneBackups = useCallback(() => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'backup:prune',
+      ...env,
+    }));
+  }, []);
+
+  const handleUpdateBackupPolicy = useCallback(
+    (updates: {
+      retention?: Partial<BackupRetentionPolicy>;
+      delayHours?: number;
+      autoBackupEnabled?: boolean;
+    }) => {
+      clientRef.current?.sendQueued((env) => ({
+        type: 'backup:policy-update',
+        ...env,
+        ...updates,
+      }));
+    },
+    [],
+  );
+
+  const handleDriveSyncNow = useCallback((snapshotId?: string) => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'backup:drive-sync-now',
+      ...env,
+      snapshotId,
+    }));
+  }, []);
+
+  const handleDriveDisconnect = useCallback(() => {
+    clientRef.current?.sendQueued((env) => ({
+      type: 'backup:drive-disconnect',
+      ...env,
+    }));
+  }, []);
+
   return (
     <div className="app-shell">
       <input
@@ -1456,6 +1537,8 @@ export function App() {
         onClose={() => setShowDrawer(false)}
         notebookStatus={notebookStatus}
         onOpenNotebooks={() => setShowNotebooks(true)}
+        backupStatus={backupStatus}
+        onOpenBackups={() => setShowBackups(true)}
         background={background}
         onBackgroundChange={handleBackgroundChange}
         inkStyle={inkStyle}
@@ -1483,6 +1566,22 @@ export function App() {
           onClose={() => setShowNotebooks(false)}
         />
       )}
+
+      <BackupModal
+        open={showBackups}
+        onClose={() => setShowBackups(false)}
+        status={backupStatus}
+        activeNotebookId={notebookStatus?.activeNotebook.id ?? null}
+        lastRestore={lastRestoreBanner}
+        onClearLastRestore={() => setLastRestoreBanner(null)}
+        onRequestRefresh={handleRequestBackupStatus}
+        onCreateSnapshot={handleCreateBackup}
+        onRestoreSnapshot={handleRestoreBackup}
+        onPruneSnapshots={handlePruneBackups}
+        onUpdatePolicy={handleUpdateBackupPolicy}
+        onDriveSyncNow={handleDriveSyncNow}
+        onDriveDisconnect={handleDriveDisconnect}
+      />
 
       {showPairing && (
         <PairingModal

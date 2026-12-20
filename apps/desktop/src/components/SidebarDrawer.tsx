@@ -1,6 +1,7 @@
 import {
   Activity,
   BookOpen,
+  Cloud,
   Compass,
   Grid3X3,
   Layers,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  BackupStatusInfo,
   CanvasBackground,
   InkStyle,
   InstrumentId,
@@ -27,6 +29,8 @@ interface SidebarDrawerProps {
   onClose: () => void;
   notebookStatus: NotebookStatusInfo | null;
   onOpenNotebooks: () => void;
+  backupStatus: BackupStatusInfo | null;
+  onOpenBackups: () => void;
   background: CanvasBackground;
   onBackgroundChange: (bg: CanvasBackground) => void;
   inkStyle: InkStyle;
@@ -50,6 +54,8 @@ export function SidebarDrawer({
   onClose,
   notebookStatus,
   onOpenNotebooks,
+  backupStatus,
+  onOpenBackups,
   background,
   onBackgroundChange,
   inkStyle,
@@ -77,7 +83,7 @@ export function SidebarDrawer({
         <div className="drawer-header">
           <div>
             <strong>SmartNotebook</strong>
-            <span className="drawer-sub">Phase 2.5</span>
+            <span className="drawer-sub">Phase 5</span>
           </div>
           <button type="button" className="hud-icon-btn" onClick={onClose} aria-label="Close menu">
             <X size={18} />
@@ -103,6 +109,38 @@ export function SidebarDrawer({
             <span className="drawer-pill-tag">Manage</span>
           </button>
         </section>
+        {/* Phase 5: Safe Backup, Retention & Optional Drive Sync */}
+        <section className="drawer-section">
+          <div className="drawer-label">
+            <Cloud size={13} /> Backup &amp; Drive Sync
+          </div>
+          <button
+            type="button"
+            className="drawer-action-btn"
+            onClick={() => {
+              onClose();
+              onOpenBackups();
+            }}
+          >
+            <span className="drawer-nb-name">
+              {backupStatus?.snapshots.length
+                ? `${backupStatus.snapshots.length} Snapshot(s)`
+                : 'Backups & Restore'}
+            </span>
+            <span className="drawer-pill-tag">
+              {backupStatus?.restoring
+                ? 'Restoring'
+                : backupStatus?.state === 'failed'
+                  ? `Failed (${backupStatus.failedCount})`
+                  : backupStatus?.pendingCount
+                    ? `Queue (${backupStatus.pendingCount})`
+                    : backupStatus?.drive.connected
+                      ? 'Synced'
+                      : 'Local'}
+            </span>
+          </button>
+        </section>
+
 
         {/* Paper & Ink */}
         <section className="drawer-section">

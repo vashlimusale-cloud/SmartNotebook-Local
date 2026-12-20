@@ -15,6 +15,10 @@ dist-server/
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
 
+# Test artifacts
+test-results/
+playwright-report/
+
 # Logs & OS files
 *.log
 .DS_Store

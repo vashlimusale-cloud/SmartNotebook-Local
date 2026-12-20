@@ -577,6 +577,146 @@ export const NotebookRenameSchema = z.object({
   title: z.string().trim().min(1).max(120),
 });
 
+
+// Phase 5: Immutable Backup Snapshots, Retention, Safe Restore & Optional Google Drive Sync
+export const BackupReasonSchema = z.enum([
+  'checkpoint',
+  'manual',
+  'pre-migration',
+  'pre-restore',
+  'scheduled',
+]);
+export type BackupReason = z.infer<typeof BackupReasonSchema>;
+
+export const BackupSyncStateSchema = z.enum([
+  'idle',
+  'pending',
+  'syncing',
+  'synced',
+  'offline',
+  'failed',
+  'restoring',
+]);
+export type BackupSyncState = z.infer<typeof BackupSyncStateSchema>;
+
+export const CredentialBackendSchema = z.enum([
+  'os-dpapi-aes',
+  'encrypted-local-vault',
+  'none',
+]);
+export type CredentialBackend = z.infer<typeof CredentialBackendSchema>;
+
+export const BackupSnapshotMetaSchema = z.object({
+  snapshotId: z.string().min(1),
+  notebookId: z.string().min(1),
+  notebookTitle: z.string().min(1),
+  reason: BackupReasonSchema,
+  createdAtMs: z.number().finite(),
+  revision: z.number().int().nonnegative(),
+  schemaVersion: z.number().int().positive(),
+  sizeBytes: z.number().int().nonnegative(),
+  assetCount: z.number().int().nonnegative(),
+  bundleSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  fileChecksums: z.record(z.string(), z.string()),
+  driveFileId: z.string().nullable().optional(),
+  uploadedAtMs: z.number().finite().nullable().optional(),
+});
+export type BackupSnapshotMeta = z.infer<typeof BackupSnapshotMetaSchema>;
+
+export const BackupRetentionPolicySchema = z.object({
+  maxSnapshotsPerNotebook: z.number().int().min(1).max(200).default(15),
+  maxAgeDays: z.number().int().min(1).max(3650).default(30),
+  keepPinnedPreRestore: z.boolean().default(true),
+});
+export type BackupRetentionPolicy = z.infer<typeof BackupRetentionPolicySchema>;
+
+export const DriveBackupConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  configured: z.boolean().default(false),
+  connected: z.boolean().default(false),
+  accountEmail: z.string().nullable().default(null),
+  folderName: z.string().trim().min(1).max(120).default('SmartNotebook Backups'),
+  delayHours: z.number().min(0).max(720).default(48),
+  autoBackupEnabled: z.boolean().default(true),
+  credentialBackend: CredentialBackendSchema.default('none'),
+});
+export type DriveBackupConfig = z.infer<typeof DriveBackupConfigSchema>;
+
+export const BackupQueueItemSchema = z.object({
+  queueId: z.string().min(1),
+  snapshotId: z.string().min(1),
+  notebookId: z.string().min(1),
+  status: z.enum(['pending', 'uploading', 'failed', 'completed']),
+  eligibleAtMs: z.number().finite(),
+  attempts: z.number().int().nonnegative(),
+  maxAttempts: z.number().int().positive(),
+  nextRetryAtMs: z.number().finite().nullable(),
+  lastError: z.string().nullable().optional(),
+  createdAtMs: z.number().finite(),
+});
+export type BackupQueueItem = z.infer<typeof BackupQueueItemSchema>;
+
+export const BackupStatusInfoSchema = z.object({
+  state: BackupSyncStateSchema,
+  lastBackupAtMs: z.number().finite().nullable(),
+  lastDriveSyncAtMs: z.number().finite().nullable(),
+  pendingCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  restoring: z.boolean(),
+  lastError: z.string().nullable(),
+  retention: BackupRetentionPolicySchema,
+  drive: DriveBackupConfigSchema,
+  snapshots: z.array(BackupSnapshotMetaSchema),
+  queue: z.array(BackupQueueItemSchema),
+});
+export type BackupStatusInfo = z.infer<typeof BackupStatusInfoSchema>;
+
+export const BackupStatusRequestSchema = z.object({
+  type: z.literal('backup:status'),
+});
+
+export const BackupCreateSchema = z.object({
+  type: z.literal('backup:create'),
+  ...OperationEnvelope,
+  notebookId: z.string().min(1).optional(),
+  reason: z.enum(['manual', 'checkpoint']).default('manual'),
+  uploadImmediately: z.boolean().default(false),
+});
+
+export const BackupRestoreSchema = z.object({
+  type: z.literal('backup:restore'),
+  ...OperationEnvelope,
+  snapshotId: z.string().min(1),
+  mode: z.enum(['full', 'selective']).default('full'),
+  includeAssets: z.boolean().default(true),
+});
+
+export const BackupPruneSchema = z.object({
+  type: z.literal('backup:prune'),
+  ...OperationEnvelope,
+  notebookId: z.string().min(1).optional(),
+});
+
+export const BackupPolicyUpdateSchema = z.object({
+  type: z.literal('backup:policy-update'),
+  ...OperationEnvelope,
+  retention: BackupRetentionPolicySchema.partial().optional(),
+  delayHours: z.number().min(0).max(720).optional(),
+  autoBackupEnabled: z.boolean().optional(),
+  folderName: z.string().trim().min(1).max(120).optional(),
+});
+
+export const BackupDriveSyncNowSchema = z.object({
+  type: z.literal('backup:drive-sync-now'),
+  ...OperationEnvelope,
+  snapshotId: z.string().min(1).optional(),
+});
+
+export const BackupDriveDisconnectSchema = z.object({
+  type: z.literal('backup:drive-disconnect'),
+  ...OperationEnvelope,
+});
+
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   SessionHelloSchema,
   StrokeStartSchema,
@@ -616,6 +756,13 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   NotebookCreateSchema,
   NotebookOpenSchema,
   NotebookRenameSchema,
+  BackupStatusRequestSchema,
+  BackupCreateSchema,
+  BackupRestoreSchema,
+  BackupPruneSchema,
+  BackupPolicyUpdateSchema,
+  BackupDriveSyncNowSchema,
+  BackupDriveDisconnectSchema,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
 
@@ -792,6 +939,21 @@ export const ServerErrorSchema = z.object({
   operationId: z.string().uuid().optional(),
 });
 
+export const ServerBackupStatusSchema = z.object({
+  type: z.literal('backup:status'),
+  status: BackupStatusInfoSchema,
+});
+
+export const ServerBackupRestoreResultSchema = z.object({
+  type: z.literal('backup:restore-result'),
+  ok: z.boolean(),
+  snapshotId: z.string().min(1),
+  mode: z.enum(['full', 'selective']),
+  preRestoreSnapshotId: z.string().nullable().optional(),
+  restoredNotebookId: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+
 export const ServerMessageSchema = z.discriminatedUnion('type', [
   SessionWelcomeSchema,
   PairingPendingSchema,
@@ -816,6 +978,8 @@ export const ServerMessageSchema = z.discriminatedUnion('type', [
   ServerCursorHideSchema,
   AckMessageSchema,
   PongSchema,
+  ServerBackupStatusSchema,
+  ServerBackupRestoreResultSchema,
   ServerErrorSchema,
 ]);
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;

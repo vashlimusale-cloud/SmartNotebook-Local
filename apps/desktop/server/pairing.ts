@@ -26,6 +26,23 @@ export interface PendingApproval extends PairingRequestInfo {
   role: ClientRole;
 }
 
+export type PhoneHandshakeResult =
+  | {
+      outcome: 'authenticated';
+      session: SessionRecord;
+      deviceLabel: string;
+      via: 'session-token' | 'remembered-device';
+    }
+  | {
+      outcome: 'pending-approval';
+      request: PendingApproval;
+    }
+  | {
+      outcome: 'error';
+      code: 'UNAUTHORIZED' | 'TOKEN_INVALID' | 'TOKEN_EXPIRED';
+      message: string;
+    };
+
 /**
  * Manages short-lived, single-use QR pairing tokens, explicit desktop pairing
  * approvals, and SQLite-persisted remembered device session tokens.
@@ -62,6 +79,71 @@ export class PairingManager {
   regenerate(nowMs = Date.now()): ActivePairingToken {
     this.activeToken = this.generateToken(nowMs);
     return this.activeToken;
+  }
+
+  /**
+   * Authoritative phone handshake precedence:
+   * 1. Valid persisted `sessionToken` -> immediate reconnect (even if a stale QR `?token=` is in URL).
+   * 2. Remembered `deviceId` in SQLite -> immediate reconnect (survives browser restart & Desktop-site toggle).
+   * 3. Valid one-time `pairingToken` -> pending explicit laptop approval.
+   * 4. Otherwise -> UNAUTHORIZED / TOKEN_INVALID / TOKEN_EXPIRED.
+   */
+  authenticatePhoneHandshake(params: {
+    sessionToken?: string;
+    deviceId: string;
+    pairingToken?: string;
+    deviceLabel: string;
+    remoteIp: string;
+    nowMs?: number;
+  }): PhoneHandshakeResult {
+    const existingToken = this.validateSessionToken(params.sessionToken, 'phone');
+    if (existingToken) {
+      return {
+        outcome: 'authenticated',
+        session: existingToken,
+        deviceLabel: params.deviceLabel || existingToken.deviceLabel,
+        via: 'session-token',
+      };
+    }
+
+    const remembered = this.findRememberedDevice(params.deviceId, 'phone');
+    if (remembered) {
+      return {
+        outcome: 'authenticated',
+        session: remembered,
+        deviceLabel: params.deviceLabel || remembered.deviceLabel,
+        via: 'remembered-device',
+      };
+    }
+
+    if (!params.pairingToken) {
+      return {
+        outcome: 'error',
+        code: 'UNAUTHORIZED',
+        message: 'Missing pairing token. Scan the QR code shown on the laptop.',
+      };
+    }
+
+    const check = this.consumePairingTokenForApproval(
+      params.pairingToken,
+      'phone',
+      params.deviceId,
+      params.deviceLabel,
+      params.remoteIp,
+      params.nowMs,
+    );
+    if (!check.ok) {
+      return {
+        outcome: 'error',
+        code: check.code,
+        message: check.message,
+      };
+    }
+
+    return {
+      outcome: 'pending-approval',
+      request: check.request,
+    };
   }
 
   /**
@@ -206,19 +288,27 @@ export class PairingManager {
   }
 
   findRememberedDevice(deviceId: string | undefined, expectedRole: ClientRole): SessionRecord | null {
-    if (!deviceId || !this.storage) return null;
-    const stored = this.storage.findRememberedDeviceById(deviceId, expectedRole);
-    if (!stored) return null;
-    const rec: SessionRecord = {
-      sessionToken: stored.sessionToken,
-      deviceId: stored.deviceId,
-      role: stored.role,
-      deviceLabel: stored.deviceLabel,
-      remembered: true,
-      createdAtMs: stored.createdAtMs,
-    };
-    this.sessions.set(rec.sessionToken, rec);
-    return rec;
+    if (!deviceId) return null;
+    if (this.storage) {
+      const stored = this.storage.findRememberedDeviceById(deviceId, expectedRole);
+      if (!stored) return null;
+      const rec: SessionRecord = {
+        sessionToken: stored.sessionToken,
+        deviceId: stored.deviceId,
+        role: stored.role,
+        deviceLabel: stored.deviceLabel,
+        remembered: true,
+        createdAtMs: stored.createdAtMs,
+      };
+      this.sessions.set(rec.sessionToken, rec);
+      return rec;
+    }
+    for (const rec of this.sessions.values()) {
+      if (rec.deviceId === deviceId && rec.role === expectedRole && rec.remembered) {
+        return rec;
+      }
+    }
+    return null;
   }
 
   listTrustedDevices(role: ClientRole = 'phone'): Array<{

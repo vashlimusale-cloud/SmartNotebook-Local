@@ -57,12 +57,14 @@ export type DurableJournalEntry =
       revision: number;
       ts: number;
       strokeIds: string[];
+      shapeIds?: string[];
     }
   | {
       kind: 'erase-area';
       revision: number;
       ts: number;
       removedStrokeIds: string[];
+      removedShapeIds?: string[];
       addedStrokes: StrokeRecord[];
     }
   | {
@@ -177,6 +179,9 @@ export class NotebookStorage {
         last_sequence INTEGER NOT NULL DEFAULT 0,
         last_ip TEXT
       );
+
+      CREATE INDEX IF NOT EXISTS idx_paired_devices_device_role
+        ON paired_devices(device_id, role);
     `);
 
     this.ensureDefaultNotebook(legacyPhase0File);
@@ -437,11 +442,15 @@ export class NotebookStorage {
               replayed += 1;
             }
           } else if (entry.kind === 'erase-strokes') {
-            doc.eraseStrokes(entry.strokeIds);
+            doc.eraseObjects(entry.strokeIds, entry.shapeIds ?? []);
             doc.revision = entry.revision;
             replayed += 1;
           } else if (entry.kind === 'erase-area') {
-            doc.applyAreaEraseDelta(entry.removedStrokeIds, entry.addedStrokes);
+            doc.applyAreaEraseDelta(
+              entry.removedStrokeIds,
+              entry.addedStrokes,
+              entry.removedShapeIds ?? [],
+            );
             doc.revision = entry.revision;
             replayed += 1;
           } else if (entry.kind === 'set-background') {
@@ -636,7 +645,7 @@ export class NotebookStorage {
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_token) DO UPDATE SET
            device_label = excluded.device_label,
-           remembered = excluded.remembered,
+           remembered = MAX(paired_devices.remembered, excluded.remembered),
            last_seen_at_ms = excluded.last_seen_at_ms`,
       )
       .run(

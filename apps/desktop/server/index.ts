@@ -600,12 +600,13 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
     }
 
     case 'object:erase': {
-      doc.eraseStrokes(msg.strokeIds);
+      doc.eraseObjects(msg.strokeIds, msg.shapeIds ?? []);
       storage.recordDurableOp(doc, {
         kind: 'erase-strokes',
         revision: doc.revision,
         ts: Date.now(),
         strokeIds: msg.strokeIds,
+        shapeIds: msg.shapeIds,
       });
       const serverSentAtMs = Date.now();
       broadcast(
@@ -631,17 +632,20 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
 
     case 'object:erase-area': {
       const result = doc.eraseArea(msg.cx, msg.cy, msg.radius);
-      if (result.removedStrokeIds.length > 0) {
+      const changed =
+        result.removedStrokeIds.length > 0 || result.removedShapeIds.length > 0;
+      if (changed) {
         storage.recordDurableOp(doc, {
           kind: 'erase-area',
           revision: doc.revision,
           ts: Date.now(),
           removedStrokeIds: result.removedStrokeIds,
+          removedShapeIds: result.removedShapeIds,
           addedStrokes: result.addedStrokes,
         });
       }
       const serverSentAtMs = Date.now();
-      if (result.removedStrokeIds.length > 0) {
+      if (changed) {
         broadcast({
           type: 'object:erase-area-applied',
           operationId: msg.operationId,
@@ -649,6 +653,7 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
           sentAtMs: msg.sentAtMs,
           clockOffsetMs: msg.clockOffsetMs,
           removedStrokeIds: result.removedStrokeIds,
+          removedShapeIds: result.removedShapeIds,
           addedStrokes: result.addedStrokes,
           ...baseMeta,
           revision: doc.revision,
@@ -1273,81 +1278,50 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
-      // Phone reconnect with valid existing sessionToken (issued previously after approval)
-      const existingToken = pairing.validateSessionToken(msg.sessionToken, 'phone');
-      if (existingToken) {
-        clearTimeout(authTimer);
-        finalizeClientSession({
-          ws,
-          role: 'phone',
-          sessionToken: existingToken.sessionToken,
-          deviceId: existingToken.deviceId,
-          deviceLabel: msg.deviceLabel || existingToken.deviceLabel,
-          remembered: existingToken.remembered,
-          remoteIp,
-          attach: (attached) => {
-            taggedWs.__snClient = attached;
-          },
-        });
-        return;
-      }
-
-      // Phone reconnect as a remembered device by deviceId (e.g., after localStorage wipe/new tab? only if explicitly remembered!)
-      const remembered = pairing.findRememberedDevice(msg.deviceId, 'phone');
-      if (remembered && !msg.pairingToken) {
-        clearTimeout(authTimer);
-        finalizeClientSession({
-          ws,
-          role: 'phone',
-          sessionToken: remembered.sessionToken,
-          deviceId: remembered.deviceId,
-          deviceLabel: msg.deviceLabel || remembered.deviceLabel,
-          remembered: true,
-          remoteIp,
-          attach: (attached) => {
-            taggedWs.__snClient = attached;
-          },
-        });
-        return;
-      }
-
-      // New phone with one-time QR pairing token -> REQUIRE EXPLICIT APPROVAL on laptop!
-      if (!msg.pairingToken) {
-        sendError(
-          ws,
-          'UNAUTHORIZED',
-          'Missing pairing token. Scan the QR code shown on the laptop.',
-        );
-        ws.close(4002, 'Missing token');
-        return;
-      }
-
-      const check = pairing.consumePairingTokenForApproval(
-        msg.pairingToken,
-        'phone',
+      const auth = pairing.authenticatePhoneHandshake({
+        sessionToken: msg.sessionToken,
         deviceId,
-        msg.deviceLabel,
+        pairingToken: msg.pairingToken,
+        deviceLabel: msg.deviceLabel,
         remoteIp,
-      );
-      if (!check.ok) {
-        sendError(ws, check.code, check.message);
-        ws.close(4002, check.code);
+      });
+
+      if (auth.outcome === 'authenticated') {
+        clearTimeout(authTimer);
+        finalizeClientSession({
+          ws,
+          role: 'phone',
+          sessionToken: auth.session.sessionToken,
+          deviceId: auth.session.deviceId,
+          deviceLabel: auth.deviceLabel,
+          remembered: auth.session.remembered,
+          remoteIp,
+          attach: (attached) => {
+            taggedWs.__snClient = attached;
+          },
+        });
+        return;
+      }
+
+      if (auth.outcome === 'error') {
+        sendError(ws, auth.code, auth.message);
+        ws.close(4002, auth.code);
         return;
       }
 
       clearTimeout(authTimer);
-      activePendingReqId = check.request.requestId;
-      pendingSockets.set(activePendingReqId, { ws, request: check.request });
+      activePendingReqId = auth.request.requestId;
+      pendingSockets.set(activePendingReqId, { ws, request: auth.request });
 
       sendJson(ws, {
         type: 'pairing:pending',
-        requestId: check.request.requestId,
+        requestId: auth.request.requestId,
         message: 'Tap Approve on the Windows laptop to finish pairing.',
       });
-      broadcastToDesktops({ type: 'pairing:request', request: check.request });
+      broadcastToDesktops({ type: 'pairing:request', request: auth.request });
       broadcastPairingStatus();
       console.log(
-        `[pairing] Approval requested by "${msg.deviceLabel}" (${remoteIp}) [${check.request.requestId}]`,
+        `[pairing] Approval requested by "${msg.deviceLabel}" (${remoteIp}) [${auth.request.requestId}]`,
       );
       return;
     }

@@ -1,4 +1,5 @@
 import { splitStrokeByCircle } from './areaErase.js';
+import { hitTestShape } from './geometry.js';
 import {
   applyTransformToImage,
   applyTransformToShape,
@@ -25,11 +26,16 @@ import {
 
 export type HistoryEntry =
   | { kind: 'add'; stroke: StrokeRecord }
-  | { kind: 'erase'; strokes: Array<{ index: number; stroke: StrokeRecord }> }
+  | {
+      kind: 'erase';
+      strokes: Array<{ index: number; stroke: StrokeRecord }>;
+      shapes?: Array<{ index: number; shape: ShapeObject }>;
+    }
   | {
       kind: 'area-erase';
       removed: Array<{ index: number; stroke: StrokeRecord }>;
       added: StrokeRecord[];
+      removedShapes?: Array<{ index: number; shape: ShapeObject }>;
     }
   | { kind: 'background'; from: CanvasBackground; to: CanvasBackground }
   | {
@@ -101,7 +107,13 @@ export interface SerializedNotebookState {
 
 export interface AreaEraseResult {
   removedStrokeIds: string[];
+  removedShapeIds: string[];
   addedStrokes: StrokeRecord[];
+}
+
+export interface EraseObjectsResult {
+  removedStrokes: StrokeRecord[];
+  removedShapes: ShapeObject[];
 }
 
 export interface CompactionResult {
@@ -153,22 +165,37 @@ function estimateHistoryEntryPoints(entry: HistoryEntry): number {
     case 'add':
       return entry.stroke.points.length;
     case 'erase':
-      return entry.strokes.reduce((sum, s) => sum + s.stroke.points.length, 0);
+      return (
+        entry.strokes.reduce((sum, s) => sum + s.stroke.points.length, 0) +
+        (entry.shapes?.length ?? 0)
+      );
     case 'area-erase':
       return (
         entry.removed.reduce((sum, s) => sum + s.stroke.points.length, 0) +
-        entry.added.reduce((sum, s) => sum + s.points.length, 0)
+        entry.added.reduce((sum, s) => sum + s.points.length, 0) +
+        (entry.removedShapes?.length ?? 0)
       );
     case 'delete-objects':
-      return entry.strokes.reduce((sum, s) => sum + s.stroke.points.length, 0) + entry.texts.length + entry.images.length;
+      return (
+        entry.strokes.reduce((sum, s) => sum + s.stroke.points.length, 0) +
+        entry.texts.length +
+        entry.images.length +
+        (entry.shapes?.length ?? 0)
+      );
     case 'duplicate-objects':
-      return entry.strokes.reduce((sum, s) => sum + s.points.length, 0) + entry.texts.length + entry.images.length;
+      return (
+        entry.strokes.reduce((sum, s) => sum + s.points.length, 0) +
+        entry.texts.length +
+        entry.images.length +
+        (entry.shapes?.length ?? 0)
+      );
     case 'transform-objects':
       return (
         entry.beforeStrokes.reduce((sum, s) => sum + s.points.length, 0) +
         entry.afterStrokes.reduce((sum, s) => sum + s.points.length, 0) +
         entry.beforeTexts.length +
-        entry.beforeImages.length
+        entry.beforeImages.length +
+        (entry.beforeShapes?.length ?? 0)
       );
     default:
       return 1;
@@ -176,7 +203,7 @@ function estimateHistoryEntryPoints(entry: HistoryEntry): number {
 }
 
 /**
- * Migrates any Phase 0 / Phase 1 serialized notebook state to schema v2 without data loss.
+ * Migrates any Phase 0 / Phase 1 serialized notebook state to schema v3 without data loss.
  */
 export function migrateDocumentState(raw: SerializedNotebookState): Required<SerializedNotebookState> {
   const defaultLayer = createDefaultLayer();
@@ -225,10 +252,10 @@ export function migrateDocumentState(raw: SerializedNotebookState): Required<Ser
 }
 
 /**
- * Authoritative document model (Phase 2 — schemaVersion 2).
- * Supports strokes, text boxes, imported images, layers, affine transforms,
- * duplicate/delete, area-erase splits, deterministic Undo/Redo, and
- * memory-bounded history compaction.
+ * Authoritative document model (schemaVersion 3).
+ * Supports strokes, text boxes, imported images, geometric shapes, layers, affine transforms,
+ * duplicate/delete, stroke & area erasing (for BOTH strokes and shapes), deterministic Undo/Redo,
+ * and memory-bounded history compaction.
  */
 export class NotebookDocument {
   public schemaVersion: number = DOCUMENT_SCHEMA_VERSION;
@@ -358,7 +385,7 @@ export class NotebookDocument {
     return true;
   }
 
-  // ---------- Strokes ----------
+  // ---------- Strokes & Shape Erasing ----------
 
   startStroke(params: {
     strokeId: string;
@@ -419,32 +446,65 @@ export class NotebookDocument {
     return active;
   }
 
-  eraseStrokes(strokeIds: readonly string[]): StrokeRecord[] {
-    if (strokeIds.length === 0) return [];
-    const targetSet = new Set(strokeIds);
-    const removed: Array<{ index: number; stroke: StrokeRecord }> = [];
+  eraseObjects(
+    strokeIds: readonly string[],
+    shapeIds: readonly string[] = [],
+  ): EraseObjectsResult {
+    if (strokeIds.length === 0 && shapeIds.length === 0) {
+      return { removedStrokes: [], removedShapes: [] };
+    }
+
+    const strokeSet = new Set(strokeIds);
+    const shapeSet = new Set(shapeIds);
+    const removedStrokes: Array<{ index: number; stroke: StrokeRecord }> = [];
     const nextStrokes: StrokeRecord[] = [];
 
     for (let i = 0; i < this.strokes.length; i += 1) {
       const s = this.strokes[i];
-      if (targetSet.has(s.id) && this.isLayerEditable(s.layerId)) {
-        removed.push({ index: i, stroke: cloneStroke(s) });
+      if (strokeSet.has(s.id) && this.isLayerEditable(s.layerId)) {
+        removedStrokes.push({ index: i, stroke: cloneStroke(s) });
       } else {
         nextStrokes.push(s);
       }
     }
 
-    for (const id of targetSet) {
+    for (const id of strokeSet) {
       this.activeStrokes.delete(id);
     }
 
-    if (removed.length === 0) return [];
+    const removedShapes: Array<{ index: number; shape: ShapeObject }> = [];
+    const nextShapes: ShapeObject[] = [];
+
+    for (let i = 0; i < this.shapes.length; i += 1) {
+      const sh = this.shapes[i];
+      if (shapeSet.has(sh.id) && this.isLayerEditable(sh.layerId)) {
+        removedShapes.push({ index: i, shape: cloneShape(sh) });
+      } else {
+        nextShapes.push(sh);
+      }
+    }
+
+    if (removedStrokes.length === 0 && removedShapes.length === 0) {
+      return { removedStrokes: [], removedShapes: [] };
+    }
 
     this.strokes = nextStrokes;
-    this.pushUndo({ kind: 'erase', strokes: removed });
+    this.shapes = nextShapes;
+    this.pushUndo({
+      kind: 'erase',
+      strokes: removedStrokes,
+      shapes: removedShapes.length > 0 ? removedShapes : undefined,
+    });
     this.redoStack.length = 0;
     this.revision += 1;
-    return removed.map((r) => r.stroke);
+    return {
+      removedStrokes: removedStrokes.map((r) => r.stroke),
+      removedShapes: removedShapes.map((r) => r.shape),
+    };
+  }
+
+  eraseStrokes(strokeIds: readonly string[], shapeIds: readonly string[] = []): StrokeRecord[] {
+    return this.eraseObjects(strokeIds, shapeIds).removedStrokes;
   }
 
   eraseArea(
@@ -476,16 +536,34 @@ export class NotebookDocument {
       }
     }
 
-    if (removed.length === 0) {
-      return { removedStrokeIds: [], addedStrokes: [] };
+    const removedShapes: Array<{ index: number; shape: ShapeObject }> = [];
+    const nextShapes: ShapeObject[] = [];
+    for (let i = 0; i < this.shapes.length; i += 1) {
+      const sh = this.shapes[i];
+      if (this.isLayerEditable(sh.layerId) && hitTestShape(sh, cx, cy, radius)) {
+        removedShapes.push({ index: i, shape: cloneShape(sh) });
+      } else {
+        nextShapes.push(sh);
+      }
+    }
+
+    if (removed.length === 0 && removedShapes.length === 0) {
+      return { removedStrokeIds: [], removedShapeIds: [], addedStrokes: [] };
     }
 
     this.strokes = nextStrokes;
-    this.pushUndo({ kind: 'area-erase', removed, added: added.map(cloneStroke) });
+    this.shapes = nextShapes;
+    this.pushUndo({
+      kind: 'area-erase',
+      removed,
+      added: added.map(cloneStroke),
+      removedShapes: removedShapes.length > 0 ? removedShapes : undefined,
+    });
     this.redoStack.length = 0;
     this.revision += 1;
     return {
       removedStrokeIds: removed.map((r) => r.stroke.id),
+      removedShapeIds: removedShapes.map((r) => r.shape.id),
       addedStrokes: added,
     };
   }
@@ -493,11 +571,16 @@ export class NotebookDocument {
   applyAreaEraseDelta(
     removedStrokeIds: readonly string[],
     addedStrokes: readonly StrokeRecord[],
+    removedShapeIds: readonly string[] = [],
   ): void {
     const removedSet = new Set(removedStrokeIds);
     this.strokes = this.strokes.filter((s) => !removedSet.has(s.id));
     for (const piece of addedStrokes) {
       this.strokes.push(cloneStroke(piece));
+    }
+    if (removedShapeIds.length > 0) {
+      const removedShapeSet = new Set(removedShapeIds);
+      this.shapes = this.shapes.filter((sh) => !removedShapeSet.has(sh.id));
     }
     this.revision += 1;
   }
@@ -809,6 +892,9 @@ export class NotebookDocument {
         for (const item of sorted) {
           this.strokes.splice(Math.min(item.index, this.strokes.length), 0, cloneStroke(item.stroke));
         }
+        for (const item of [...(entry.shapes ?? [])].sort((a, b) => a.index - b.index)) {
+          this.shapes.splice(Math.min(item.index, this.shapes.length), 0, cloneShape(item.shape));
+        }
         break;
       }
       case 'area-erase': {
@@ -817,6 +903,9 @@ export class NotebookDocument {
         const sorted = [...entry.removed].sort((a, b) => a.index - b.index);
         for (const item of sorted) {
           this.strokes.splice(Math.min(item.index, this.strokes.length), 0, cloneStroke(item.stroke));
+        }
+        for (const item of [...(entry.removedShapes ?? [])].sort((a, b) => a.index - b.index)) {
+          this.shapes.splice(Math.min(item.index, this.shapes.length), 0, cloneShape(item.shape));
         }
         break;
       }
@@ -913,12 +1002,20 @@ export class NotebookDocument {
       case 'erase': {
         const ids = new Set(entry.strokes.map((s) => s.stroke.id));
         this.strokes = this.strokes.filter((s) => !ids.has(s.id));
+        if (entry.shapes && entry.shapes.length > 0) {
+          const shIds = new Set(entry.shapes.map((s) => s.shape.id));
+          this.shapes = this.shapes.filter((sh) => !shIds.has(sh.id));
+        }
         break;
       }
       case 'area-erase': {
         const removedIds = new Set(entry.removed.map((r) => r.stroke.id));
         this.strokes = this.strokes.filter((s) => !removedIds.has(s.id));
         for (const piece of entry.added) this.strokes.push(cloneStroke(piece));
+        if (entry.removedShapes && entry.removedShapes.length > 0) {
+          const shIds = new Set(entry.removedShapes.map((s) => s.shape.id));
+          this.shapes = this.shapes.filter((sh) => !shIds.has(sh.id));
+        }
         break;
       }
       case 'background':

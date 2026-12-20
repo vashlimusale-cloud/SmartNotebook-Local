@@ -8,22 +8,33 @@ import {
   type SnappingSettings,
 } from './schemas.js';
 
+export const WORLD_UNITS_PER_CM = 50;
+
 export const DEFAULT_SNAPPING_SETTINGS: SnappingSettings = {
   gridSnap: false, // Default OFF so freehand writing stays completely unaffected
   gridStep: 32,
   angleSnap: false, // Default OFF
   angleStepDeg: 15,
   smartShapeSuggest: true, // Non-destructive suggestion pill only (never overwrites raw ink)
+  pinMeasurements: false,
 };
 
 export function createDefaultInstrumentsState(): InstrumentsState {
   return {
-    ruler: { visible: false, x: 240, y: 260, size: 420, angleDeg: 0 },
-    protractor: { visible: false, x: 460, y: 360, size: 150, angleDeg: 0 },
-    compass: { visible: false, x: 480, y: 280, size: 120, angleDeg: 0 },
+    ruler: { visible: false, x: 240, y: 260, size: 450, angleDeg: 0 },
+    protractor: { visible: false, x: 460, y: 360, size: 155, angleDeg: 0, mode360: false },
+    compass: { visible: false, x: 480, y: 280, size: 125, angleDeg: 0, pinned: false },
     setSquare45: { visible: false, x: 280, y: 360, size: 220, angleDeg: 0 },
     setSquare3060: { visible: false, x: 520, y: 380, size: 240, angleDeg: 0 },
   };
+}
+
+export function worldToCm(units: number): number {
+  return units / WORLD_UNITS_PER_CM;
+}
+
+export function formatCm(units: number): string {
+  return `${worldToCm(units).toFixed(1)} cm`;
 }
 
 // ---------- Grid & Angle Snapping ----------
@@ -76,7 +87,18 @@ export function snapLineEndpoint(
   return snapPointToGrid(tx, ty, settings);
 }
 
-// ---------- Precision Instrument Edge Snapping ----------
+// ---------- Precision Instrument Edge & Ray Snapping ----------
+
+export interface SnapGuide {
+  kind: 'line' | 'circle';
+  x1: number;
+  y1: number;
+  x2?: number;
+  y2?: number;
+  radius?: number;
+  angleDeg?: number;
+  label?: string;
+}
 
 function projectOntoSegment(
   px: number,
@@ -103,20 +125,26 @@ function rotateOffset(ox: number, oy: number, angleDeg: number): { x: number; y:
   return { x: ox * c - oy * s, y: ox * s + oy * c };
 }
 
+function normalizeDeg360(deg: number): number {
+  return ((deg % 360) + 360) % 360;
+}
+
 /**
- * Projects a world-space point onto the closest edge of any visible precision instrument
- * (ruler top/bottom edge, set-square triangle edges, or compass circumference) within `tolerance`.
+ * Projects a world-space point onto the closest edge or ray of any visible precision instrument
+ * (ruler top/bottom edge, protractor baseline / rim / 5° angle rays, compass circumference,
+ * or set-square triangle edges) within `tolerance`.
  */
 export function snapPointToInstruments(
   px: number,
   py: number,
   instruments: InstrumentsState,
   tolerance = 18,
-): { x: number; y: number; snappedTo: string | null } {
+): { x: number; y: number; snappedTo: string | null; guide?: SnapGuide } {
   let bestDist = tolerance;
   let bestX = px;
   let bestY = py;
   let snappedTo: string | null = null;
+  let guide: SnapGuide | undefined;
 
   const checkEdge = (ax: number, ay: number, bx: number, by: number, name: string) => {
     const p = projectOntoSegment(px, py, ax, ay, bx, by);
@@ -125,10 +153,11 @@ export function snapPointToInstruments(
       bestX = p.x;
       bestY = p.y;
       snappedTo = name;
+      guide = { kind: 'line', x1: ax, y1: ay, x2: bx, y2: by };
     }
   };
 
-  // Ruler edges (top & bottom of bar centered vertically at y=0, width=size, height=52)
+  // Ruler edges (top & bottom of bar centered vertically at y=0, width=size, height=58)
   if (instruments.ruler.visible) {
     const r = instruments.ruler;
     const halfH = 26;
@@ -138,6 +167,81 @@ export function snapPointToInstruments(
     const br = rotateOffset(r.size, halfH, r.angleDeg);
     checkEdge(r.x + tl.x, r.y + tl.y, r.x + tr.x, r.y + tr.y, 'ruler');
     checkEdge(r.x + bl.x, r.y + bl.y, r.x + br.x, r.y + br.y, 'ruler');
+  }
+
+  // Protractor baseline, rim arc, and 5° angle ray snapping
+  if (instruments.protractor.visible) {
+    const p = instruments.protractor;
+    const R = p.size;
+    // Baseline edge
+    const left = rotateOffset(-R, 0, p.angleDeg);
+    const right = rotateOffset(R, 0, p.angleDeg);
+    checkEdge(p.x + left.x, p.y + left.y, p.x + right.x, p.y + right.y, 'protractor');
+
+    const dx = px - p.x;
+    const dy = py - p.y;
+    const distFromCenter = Math.hypot(dx, dy);
+
+    if (distFromCenter > 8) {
+      // Transform point into protractor local space (0° = +X, 90° = -Y upper half)
+      const local = rotateOffset(dx, dy, -p.angleDeg);
+      const localDegCCW = normalizeDeg360((-Math.atan2(local.y, local.x) * 180) / Math.PI);
+      const inActiveHalf = p.mode360 ? true : localDegCCW <= 185 || localDegCCW >= 355;
+
+      // Outer rim arc snap
+      if (inActiveHalf) {
+        const rimDiff = Math.abs(distFromCenter - R);
+        if (rimDiff < bestDist) {
+          bestDist = rimDiff;
+          bestX = p.x + (dx / distFromCenter) * R;
+          bestY = p.y + (dy / distFromCenter) * R;
+          snappedTo = 'protractor';
+          guide = {
+            kind: 'circle',
+            x1: p.x,
+            y1: p.y,
+            radius: R,
+            angleDeg: Math.round(localDegCCW % 360),
+            label: `${Math.round(localDegCCW % 360)}°`,
+          };
+        }
+      }
+
+      // Angle ray snap (every 5° within protractor reach up to 1.45 * R)
+      if (inActiveHalf && distFromCenter >= 16 && distFromCenter <= R * 1.45) {
+        const snappedLocalDeg = Math.round(localDegCCW / 5) * 5;
+        const clampedDeg = p.mode360
+          ? normalizeDeg360(snappedLocalDeg)
+          : Math.max(0, Math.min(180, snappedLocalDeg));
+        const rayRad = (-clampedDeg * Math.PI) / 180;
+        const rayEndLocal = { x: Math.cos(rayRad) * R * 1.35, y: Math.sin(rayRad) * R * 1.35 };
+        const rayEndWorld = rotateOffset(rayEndLocal.x, rayEndLocal.y, p.angleDeg);
+        const proj = projectOntoSegment(
+          px,
+          py,
+          p.x,
+          p.y,
+          p.x + rayEndWorld.x,
+          p.y + rayEndWorld.y,
+        );
+        // Slightly tighter threshold for rays so they don't fight the rim
+        if (proj.dist < Math.min(bestDist, tolerance * 0.72)) {
+          bestDist = proj.dist;
+          bestX = proj.x;
+          bestY = proj.y;
+          snappedTo = 'protractor-ray';
+          guide = {
+            kind: 'line',
+            x1: p.x,
+            y1: p.y,
+            x2: p.x + rayEndWorld.x,
+            y2: p.y + rayEndWorld.y,
+            angleDeg: clampedDeg,
+            label: `${clampedDeg}°`,
+          };
+        }
+      }
+    }
   }
 
   // Compass arc circumference
@@ -152,6 +256,13 @@ export function snapPointToInstruments(
       bestX = c.x + (dx / d) * c.size;
       bestY = c.y + (dy / d) * c.size;
       snappedTo = 'compass';
+      guide = {
+        kind: 'circle',
+        x1: c.x,
+        y1: c.y,
+        radius: c.size,
+        label: `r = ${formatCm(c.size)}`,
+      };
     }
   }
 
@@ -168,7 +279,7 @@ export function snapPointToInstruments(
     checkEdge(v2.x, v2.y, v0.x, v0.y, 'setSquare45');
   }
 
-  // Set Square 30-60° (right triangle with legs size and size*sqrt(3)/1.45)
+  // Set Square 30-60° (right triangle with legs size and size*tan(60°)*0.65)
   if (instruments.setSquare3060.visible) {
     const sq = instruments.setSquare3060;
     const tall = sq.size * Math.tan((60 * Math.PI) / 180) * 0.65;
@@ -182,7 +293,370 @@ export function snapPointToInstruments(
     checkEdge(v2.x, v2.y, v0.x, v0.y, 'setSquare3060');
   }
 
-  return { x: bestX, y: bestY, snappedTo };
+  return { x: bestX, y: bestY, snappedTo, guide };
+}
+
+// ---------- Shape Geometry Builders & Measurements ----------
+
+export function buildSquareBounds(
+  startX: number,
+  startY: number,
+  curX: number,
+  curY: number,
+): { x: number; y: number; width: number; height: number } {
+  const dx = curX - startX;
+  const dy = curY - startY;
+  const side = Math.max(Math.abs(dx), Math.abs(dy));
+  const x = dx >= 0 ? startX : startX - side;
+  const y = dy >= 0 ? startY : startY - side;
+  return { x, y, width: side, height: side };
+}
+
+export function buildCircleBounds(
+  startX: number,
+  startY: number,
+  curX: number,
+  curY: number,
+): { x: number; y: number; width: number; height: number } {
+  return buildSquareBounds(startX, startY, curX, curY);
+}
+
+export function buildTriangleVertices(
+  startX: number,
+  startY: number,
+  curX: number,
+  curY: number,
+): Array<{ x: number; y: number }> {
+  const minX = Math.min(startX, curX);
+  const maxX = Math.max(startX, curX);
+  const minY = Math.min(startY, curY);
+  const maxY = Math.max(startY, curY);
+  const top = { x: (minX + maxX) * 0.5, y: minY };
+  const bottomRight = { x: maxX, y: maxY };
+  const bottomLeft = { x: minX, y: maxY };
+  return [top, bottomRight, bottomLeft];
+}
+
+export function getArrowHeadPoints(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  strokeWidth: number,
+): { left: { x: number; y: number }; right: { x: number; y: number } } {
+  const angle = Math.atan2(by - ay, bx - ax);
+  const len = Math.hypot(bx - ax, by - ay);
+  const headLen = Math.min(len * 0.42, Math.max(12, strokeWidth * 3.8));
+  const spread = Math.PI / 6.2;
+  return {
+    left: {
+      x: bx - headLen * Math.cos(angle - spread),
+      y: by - headLen * Math.sin(angle - spread),
+    },
+    right: {
+      x: bx - headLen * Math.cos(angle + spread),
+      y: by - headLen * Math.sin(angle + spread),
+    },
+  };
+}
+
+export function computeCompassArcShape(params: {
+  cx: number;
+  cy: number;
+  radius: number;
+  startAngleDeg: number;
+  sweepAngleDeg: number;
+  color: string;
+  strokeWidth: number;
+  layerId: string;
+  showMeasurements?: boolean;
+  createId?: () => string;
+}): ShapeObject {
+  const makeId = params.createId ?? createOperationId;
+  const r = Math.max(8, params.radius);
+  const absSweep = Math.abs(params.sweepAngleDeg);
+  const isFullCircle = absSweep >= 355;
+
+  if (isFullCircle) {
+    return {
+      id: makeId(),
+      kind: 'shape',
+      shapeType: 'circle',
+      x: params.cx - r,
+      y: params.cy - r,
+      width: r * 2,
+      height: r * 2,
+      color: params.color,
+      strokeWidth: params.strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements: params.showMeasurements,
+      layerId: params.layerId,
+      createdAtMs: Date.now(),
+    };
+  }
+
+  return {
+    id: makeId(),
+    kind: 'shape',
+    shapeType: 'arc',
+    x: params.cx - r,
+    y: params.cy - r,
+    width: r * 2,
+    height: r * 2,
+    startAngleDeg: params.startAngleDeg,
+    endAngleDeg: params.startAngleDeg + params.sweepAngleDeg,
+    color: params.color,
+    strokeWidth: params.strokeWidth,
+    fillColor: null,
+    opacity: 1,
+    rotation: 0,
+    showMeasurements: params.showMeasurements,
+    layerId: params.layerId,
+    createdAtMs: Date.now(),
+  };
+}
+
+export interface ShapeMeasurementReadout {
+  label: string;
+  anchorX: number;
+  anchorY: number;
+}
+
+export function formatShapeMeasurement(shape: ShapeObject): ShapeMeasurementReadout {
+  if ((shape.shapeType === 'line' || shape.shapeType === 'arrow') && shape.vertices && shape.vertices.length >= 2) {
+    const [a, b] = shape.vertices;
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    let deg = (-Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+    if (deg < 0) deg += 360;
+    const displayDeg = Math.round(deg) % 360;
+    return {
+      label: `${formatCm(len)} · ${displayDeg}°`,
+      anchorX: (a.x + b.x) * 0.5,
+      anchorY: (a.y + b.y) * 0.5 - 16,
+    };
+  }
+
+  if (shape.shapeType === 'circle') {
+    const r = Math.max(shape.width, shape.height) * 0.5;
+    return {
+      label: `r = ${formatCm(r)} · d = ${formatCm(r * 2)}`,
+      anchorX: shape.x + shape.width * 0.5,
+      anchorY: shape.y - 14,
+    };
+  }
+
+  if (shape.shapeType === 'arc') {
+    const r = Math.max(shape.width, shape.height) * 0.5;
+    const sweep = Math.abs((shape.endAngleDeg ?? 90) - (shape.startAngleDeg ?? 0));
+    return {
+      label: `r = ${formatCm(r)} · ${Math.round(sweep)}°`,
+      anchorX: shape.x + shape.width * 0.5,
+      anchorY: shape.y - 14,
+    };
+  }
+
+  if (shape.shapeType === 'ellipse') {
+    return {
+      label: `${formatCm(shape.width)} × ${formatCm(shape.height)}`,
+      anchorX: shape.x + shape.width * 0.5,
+      anchorY: shape.y - 14,
+    };
+  }
+
+  if (shape.shapeType === 'triangle' && shape.vertices && shape.vertices.length >= 3) {
+    const [v0, v1, v2] = shape.vertices;
+    const s1 = Math.hypot(v1.x - v0.x, v1.y - v0.y);
+    const s2 = Math.hypot(v2.x - v1.x, v2.y - v1.y);
+    const s3 = Math.hypot(v0.x - v2.x, v0.y - v2.y);
+    const b = getBounds(shape.vertices);
+    return {
+      label: `b ${formatCm(b.width)} × h ${formatCm(b.height)} (${worldToCm(s1).toFixed(1)}/${worldToCm(s2).toFixed(1)}/${worldToCm(s3).toFixed(1)})`,
+      anchorX: (b.minX + b.maxX) * 0.5,
+      anchorY: b.minY - 14,
+    };
+  }
+
+  if (shape.shapeType === 'polygon' && shape.vertices && shape.vertices.length >= 3) {
+    let perim = 0;
+    for (let i = 0; i < shape.vertices.length; i += 1) {
+      const a = shape.vertices[i];
+      const b = shape.vertices[(i + 1) % shape.vertices.length];
+      perim += Math.hypot(b.x - a.x, b.y - a.y);
+    }
+    const b = getBounds(shape.vertices);
+    return {
+      label: `${shape.vertices.length}-gon · P = ${formatCm(perim)}`,
+      anchorX: (b.minX + b.maxX) * 0.5,
+      anchorY: b.minY - 14,
+    };
+  }
+
+  // Square / Rectangle
+  return {
+    label: `${formatCm(shape.width)} × ${formatCm(shape.height)}`,
+    anchorX: shape.x + shape.width * 0.5,
+    anchorY: shape.y - 14,
+  };
+}
+
+// ---------- Geometric Shape Hit-Testing (Stroke & Area Eraser) ----------
+
+function pointInPolygon(px: number, py: number, verts: ReadonlyArray<{ x: number; y: number }>): boolean {
+  let inside = false;
+  for (let i = 0, j = verts.length - 1; i < verts.length; j = i++) {
+    const xi = verts[i].x;
+    const yi = verts[i].y;
+    const xj = verts[j].x;
+    const yj = verts[j].y;
+    const intersect =
+      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function isAngleWithinArc(angleDeg: number, startDeg: number, endDeg: number): boolean {
+  const sweep = endDeg - startDeg;
+  if (Math.abs(sweep) >= 360) return true;
+  if (sweep >= 0) {
+    const rel = normalizeDeg360(angleDeg - startDeg);
+    return rel <= sweep + 0.5;
+  }
+  const rel = normalizeDeg360(startDeg - angleDeg);
+  return rel <= -sweep + 0.5;
+}
+
+/**
+ * Accurate geometric hit-testing for ALL ShapeObject variants (line, arrow, rectangle,
+ * square, triangle, circle, ellipse, polygon, arc) respecting stroke width, fill, and rotation.
+ */
+export function hitTestShape(
+  shape: ShapeObject,
+  wx: number,
+  wy: number,
+  radius: number,
+): boolean {
+  const threshold = Math.max(4, radius + shape.strokeWidth * 0.55);
+
+  // Line / Arrow
+  if (
+    (shape.shapeType === 'line' || shape.shapeType === 'arrow') &&
+    shape.vertices &&
+    shape.vertices.length >= 2
+  ) {
+    const [a, b] = shape.vertices;
+    if (projectOntoSegment(wx, wy, a.x, a.y, b.x, b.y).dist <= threshold) {
+      return true;
+    }
+    if (shape.shapeType === 'arrow') {
+      const head = getArrowHeadPoints(a.x, a.y, b.x, b.y, shape.strokeWidth);
+      if (projectOntoSegment(wx, wy, b.x, b.y, head.left.x, head.left.y).dist <= threshold) {
+        return true;
+      }
+      if (projectOntoSegment(wx, wy, b.x, b.y, head.right.x, head.right.y).dist <= threshold) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Polygon / Triangle with vertices
+  if (
+    (shape.shapeType === 'polygon' || shape.shapeType === 'triangle') &&
+    shape.vertices &&
+    shape.vertices.length >= 3
+  ) {
+    const verts = shape.vertices;
+    for (let i = 0; i < verts.length; i += 1) {
+      const a = verts[i];
+      const b = verts[(i + 1) % verts.length];
+      if (projectOntoSegment(wx, wy, a.x, a.y, b.x, b.y).dist <= threshold) {
+        return true;
+      }
+    }
+    if (shape.fillColor && pointInPolygon(wx, wy, verts)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Transform test point into unrotated shape-local space around (shape.x, shape.y)
+  let lx = wx - shape.x;
+  let ly = wy - shape.y;
+  if (shape.rotation) {
+    const unrot = rotateOffset(lx, ly, -shape.rotation);
+    lx = unrot.x;
+    ly = unrot.y;
+  }
+
+  const w = shape.width;
+  const h = shape.height;
+
+  // Arc
+  if (shape.shapeType === 'arc') {
+    const r = Math.max(1, Math.max(w, h) * 0.5);
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const dx = lx - cx;
+    const dy = ly - cy;
+    const dist = Math.hypot(dx, dy);
+    const startDeg = shape.startAngleDeg ?? 0;
+    const endDeg = shape.endAngleDeg ?? 90;
+    const angDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+    if (Math.abs(dist - r) <= threshold && isAngleWithinArc(angDeg, startDeg, endDeg)) {
+      return true;
+    }
+    // Check endpoints of arc
+    const sRad = (startDeg * Math.PI) / 180;
+    const eRad = (endDeg * Math.PI) / 180;
+    const sx = cx + Math.cos(sRad) * r;
+    const sy = cy + Math.sin(sRad) * r;
+    const ex = cx + Math.cos(eRad) * r;
+    const ey = cy + Math.sin(eRad) * r;
+    return Math.hypot(lx - sx, ly - sy) <= threshold || Math.hypot(lx - ex, ly - ey) <= threshold;
+  }
+
+  // Circle / Ellipse
+  if (shape.shapeType === 'circle' || shape.shapeType === 'ellipse') {
+    const rx = Math.max(1, w * 0.5);
+    const ry = Math.max(1, h * 0.5);
+    const dx = lx - rx;
+    const dy = ly - ry;
+    const nx = dx / rx;
+    const ny = dy / ry;
+    const norm = Math.hypot(nx, ny);
+    if (shape.fillColor && norm <= 1) {
+      return true;
+    }
+    if (norm < 1e-6) {
+      return Math.min(rx, ry) <= threshold;
+    }
+    // First-order geometric distance from point to ellipse boundary
+    const gradLen = Math.hypot(nx / rx, ny / ry);
+    const approxDist = Math.abs(norm - 1) / Math.max(1e-6, gradLen);
+    return approxDist <= threshold;
+  }
+
+  // Rectangle / Square (default fallback)
+  const corners = [
+    { x: 0, y: 0 },
+    { x: w, y: 0 },
+    { x: w, y: h },
+    { x: 0, y: h },
+  ];
+  for (let i = 0; i < 4; i += 1) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    if (projectOntoSegment(lx, ly, a.x, a.y, b.x, b.y).dist <= threshold) {
+      return true;
+    }
+  }
+  if (shape.fillColor && lx >= 0 && lx <= w && ly >= 0 && ly <= h) {
+    return true;
+  }
+  return false;
 }
 
 // ---------- Offline Smart Shape Recognition (with strict confidence fallback) ----------
@@ -405,7 +879,6 @@ export function recognizeShape(
 
   // Triangle or simple closed polygon (3..7 sharp vertices)
   if (verts.length >= 3 && verts.length <= 7) {
-    // Score closeness of raw points to polygon edges
     let polyDevSum = 0;
     for (const pt of rawPoints) {
       let best = Infinity;
@@ -421,13 +894,15 @@ export function recognizeShape(
     const polyConfidence = Math.max(0, Math.min(1, 1 - meanEdgeRatio * 12));
     if (polyConfidence >= SHAPE_CONFIDENCE_THRESHOLD) {
       const b = getBounds(verts);
+      const isTriangle = verts.length === 3;
+      const shapeType: ShapeType = isTriangle ? 'triangle' : 'polygon';
       return {
-        kind: 'polygon',
+        kind: shapeType,
         confidence: polyConfidence,
         shape: {
           id: makeId(),
           kind: 'shape',
-          shapeType: 'polygon',
+          shapeType,
           x: b.minX,
           y: b.minY,
           width: b.width,

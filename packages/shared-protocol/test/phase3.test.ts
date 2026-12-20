@@ -117,7 +117,7 @@ describe('Phase 3: geometry instruments, snapping, smart shape recognition, sche
       { x: 0, y: 100, p: 0.5 },
     ];
     const triRec = recognizeShape(triPts, style);
-    expect(triRec.kind).toBe('polygon');
+    expect(triRec.kind).toBe('triangle');
     expect(triRec.shape?.vertices?.length).toBe(3);
   });
 

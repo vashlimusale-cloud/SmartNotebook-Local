@@ -11,11 +11,14 @@ export type DrawingTool = z.infer<typeof ToolSchema>;
 
 export const ShapeTypeSchema = z.enum([
   'line',
+  'arrow',
   'rectangle',
   'square',
+  'triangle',
   'circle',
   'ellipse',
   'polygon',
+  'arc',
 ]);
 export type ShapeType = z.infer<typeof ShapeTypeSchema>;
 
@@ -30,7 +33,10 @@ export const ActiveToolSchema = z.enum([
   'pointer',
   'pan',
   'shape-line',
+  'shape-arrow',
+  'shape-square',
   'shape-rect',
+  'shape-triangle',
   'shape-circle',
   'shape-ellipse',
   'shape-polygon',
@@ -137,6 +143,9 @@ export const ShapeObjectSchema = z.object({
   width: z.number().finite().nonnegative().max(12000),
   height: z.number().finite().nonnegative().max(12000),
   vertices: z.array(Point2DSchema).optional(),
+  startAngleDeg: z.number().finite().optional(),
+  endAngleDeg: z.number().finite().optional(),
+  showMeasurements: z.boolean().optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/),
   strokeWidth: z.number().finite().positive().max(120),
   fillColor: z
@@ -166,6 +175,8 @@ export const InstrumentTransformSchema = z.object({
   y: z.number().finite(),
   size: z.number().finite().positive().max(2400),
   angleDeg: z.number().finite(),
+  pinned: z.boolean().optional(),
+  mode360: z.boolean().optional(),
 });
 export type InstrumentTransform = z.infer<typeof InstrumentTransformSchema>;
 
@@ -184,6 +195,7 @@ export const SnappingSettingsSchema = z.object({
   angleSnap: z.boolean(),
   angleStepDeg: z.number().finite().positive().max(90),
   smartShapeSuggest: z.boolean(),
+  pinMeasurements: z.boolean().optional(),
 });
 export type SnappingSettings = z.infer<typeof SnappingSettingsSchema>;
 
@@ -322,7 +334,8 @@ export const StrokeCommitSchema = z.object({
 export const ObjectEraseSchema = z.object({
   type: z.literal('object:erase'),
   ...OperationEnvelope,
-  strokeIds: z.array(z.string().uuid()).min(1).max(500),
+  strokeIds: z.array(z.string().uuid()).max(500).default([]),
+  shapeIds: z.array(z.string().uuid()).max(500).optional(),
 });
 
 export const ObjectEraseAreaSchema = z.object({
@@ -645,6 +658,7 @@ export const ServerObjectEraseAreaAppliedSchema = z.object({
   sentAtMs: z.number().finite(),
   clockOffsetMs: z.number().finite().optional(),
   removedStrokeIds: z.array(z.string().uuid()),
+  removedShapeIds: z.array(z.string().uuid()).optional(),
   addedStrokes: z.array(StrokeSchema),
   ...ServerMeta,
 });
@@ -743,6 +757,13 @@ export function parseClientMessage(raw: unknown): ClientMessage | null {
   ) {
     return null;
   }
+  if (
+    msg.type === 'object:erase' &&
+    msg.strokeIds.length === 0 &&
+    (msg.shapeIds?.length ?? 0) === 0
+  ) {
+    return null;
+  }
   return msg;
 }
 
@@ -754,6 +775,13 @@ export function parseServerMessage(raw: unknown): ServerMessage | null {
     msg.type === 'stroke:append' &&
     (msg.points?.length ?? 0) === 0 &&
     (msg.pts?.length ?? 0) === 0
+  ) {
+    return null;
+  }
+  if (
+    msg.type === 'object:erase' &&
+    msg.strokeIds.length === 0 &&
+    (msg.shapeIds?.length ?? 0) === 0
   ) {
     return null;
   }

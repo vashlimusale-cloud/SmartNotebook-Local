@@ -9,6 +9,7 @@ import {
   useState,
 } from 'react';
 import {
+  Ellipse,
   Group,
   Image as KonvaImage,
   Layer,
@@ -21,10 +22,12 @@ import {
 import type Konva from 'konva';
 import {
   buildStrokeOutline,
+  createOperationId,
   drawActiveStroke2D,
   drawRemoteCursor2D,
   extractCoalescedSamples,
   getImageBBox,
+  getShapeBBox,
   getStrokeBBox,
   getTextBBox,
   getToolDefaultOpacity,
@@ -32,9 +35,11 @@ import {
   hitTestStroke,
   isDuplicateSample,
   screenToWorld,
+  snapLineEndpoint,
+  snapPointToGrid,
+  snapPointToInstruments,
   SpatialIndex,
   unionBBoxes,
-  worldToScreen,
   zoomAroundScreenPoint,
   type ActiveStrokeRenderData,
   type ActiveTool,
@@ -44,10 +49,13 @@ import {
   type ImageObject,
   type InkPoint,
   type InkStyle,
+  type InstrumentsState,
   type LayerRecord,
   type PhoneFrame,
   type Point2D,
   type RemoteCursor,
+  type ShapeObject,
+  type SnappingSettings,
   type StrokeRecord,
   type TextObject,
   type ViewportState,
@@ -77,6 +85,71 @@ const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord
       listening={false}
       perfectDrawEnabled={false}
       globalCompositeOperation={stroke.tool === 'highlighter' ? 'multiply' : 'source-over'}
+    />
+  );
+});
+
+const GeometricShapeItem = memo(function GeometricShapeItem({ shape }: { shape: ShapeObject }) {
+  if (shape.shapeType === 'line' && shape.vertices && shape.vertices.length >= 2) {
+    const flat = shape.vertices.flatMap((v) => [v.x, v.y]);
+    return (
+      <Line
+        points={flat}
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        opacity={shape.opacity ?? 1}
+        lineCap="round"
+        lineJoin="round"
+        listening={false}
+      />
+    );
+  }
+  if (shape.shapeType === 'polygon' && shape.vertices && shape.vertices.length >= 3) {
+    const flat = shape.vertices.flatMap((v) => [v.x, v.y]);
+    return (
+      <Line
+        points={flat}
+        closed
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        fill={shape.fillColor ?? undefined}
+        opacity={shape.opacity ?? 1}
+        lineCap="round"
+        lineJoin="round"
+        listening={false}
+      />
+    );
+  }
+  if (shape.shapeType === 'circle' || shape.shapeType === 'ellipse') {
+    const rx = Math.max(1, shape.width * 0.5);
+    const ry = Math.max(1, shape.height * 0.5);
+    return (
+      <Ellipse
+        x={shape.x + rx}
+        y={shape.y + ry}
+        radiusX={rx}
+        radiusY={ry}
+        rotation={shape.rotation ?? 0}
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        fill={shape.fillColor ?? undefined}
+        opacity={shape.opacity ?? 1}
+        listening={false}
+      />
+    );
+  }
+  return (
+    <Rect
+      x={shape.x}
+      y={shape.y}
+      width={Math.max(1, shape.width)}
+      height={Math.max(1, shape.height)}
+      rotation={shape.rotation ?? 0}
+      stroke={shape.color}
+      strokeWidth={shape.strokeWidth}
+      fill={shape.fillColor ?? undefined}
+      opacity={shape.opacity ?? 1}
+      listening={false}
     />
   );
 });
@@ -124,9 +197,6 @@ const CanvasImageItem = memo(function CanvasImageItem({ image }: { image: ImageO
   );
 });
 
-/**
- * Bright, crisp high-contrast paper & grid backgrounds (Phase 2 UX polish).
- */
 const BackgroundGrid = memo(function BackgroundGrid({
   background,
   viewport,
@@ -216,6 +286,7 @@ export interface SmartboardCanvasProps {
   strokes: StrokeRecord[];
   texts: TextObject[];
   images: ImageObject[];
+  shapes: ShapeObject[];
   layers: LayerRecord[];
   activeLayerId: string;
   background: CanvasBackground;
@@ -227,6 +298,8 @@ export interface SmartboardCanvasProps {
   size: number;
   selectedIds: string[];
   onSelectionChange: (ids: string[]) => void;
+  instruments: InstrumentsState;
+  snapping: SnappingSettings;
   phoneFrames: PhoneFrame[];
   onActiveRenderTime?: (ms: number) => void;
   onLocalStrokeStart: (
@@ -237,11 +310,16 @@ export interface SmartboardCanvasProps {
     point: InkPoint,
   ) => string;
   onLocalStrokeAppend: (strokeId: string, points: InkPoint[]) => void;
-  onLocalStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
+  onLocalStrokeCommit: (strokeId: string, finalPoints: InkPoint[], allPoints: InkPoint[]) => void;
+  onLocalShapeCreate: (shape: ShapeObject) => void;
   onLocalErase: (strokeIds: string[]) => void;
   onLocalEraseArea: (cx: number, cy: number, radius: number) => void;
   onTransformSelected: (ids: string[], tx: AffineTransform) => void;
   onRequestTextEdit: (existing: TextObject | null, worldX: number, worldY: number) => void;
+}
+
+function isShapeTool(tool: ActiveTool): boolean {
+  return tool.startsWith('shape-');
 }
 
 export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProps>(
@@ -250,6 +328,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       strokes,
       texts,
       images,
+      shapes,
       layers,
       activeLayerId,
       background,
@@ -261,11 +340,14 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       size,
       selectedIds,
       onSelectionChange,
+      instruments,
+      snapping,
       phoneFrames,
       onActiveRenderTime,
       onLocalStrokeStart,
       onLocalStrokeAppend,
       onLocalStrokeCommit,
+      onLocalShapeCreate,
       onLocalErase,
       onLocalEraseArea,
       onTransformSelected,
@@ -284,15 +366,18 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     viewportRef.current = viewport;
     const dimsRef = useRef(dims);
     dimsRef.current = dims;
+    const instrumentsRef = useRef(instruments);
+    instrumentsRef.current = instruments;
+    const snappingRef = useRef(snapping);
+    snappingRef.current = snapping;
     const onActiveRenderTimeRef = useRef(onActiveRenderTime);
     onActiveRenderTimeRef.current = onActiveRenderTime;
 
-    // Spatial index (rbush) kept synced whenever committed objects change
     const spatialIndex = useMemo(() => {
       const idx = new SpatialIndex();
-      idx.rebuild(strokes, texts, images, layers[0]?.id ?? 'layer-notes');
+      idx.rebuild(strokes, texts, images, layers[0]?.id ?? 'layer-notes', shapes);
       return idx;
-    }, [strokes, texts, images, layers]);
+    }, [strokes, texts, images, shapes, layers]);
 
     const sortedLayers = useMemo(() => [...layers].sort((a, b) => a.order - b.order), [layers]);
     const editableLayerIds = useMemo(
@@ -305,19 +390,13 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     const selectionBBox = useMemo(() => {
       if (selectedIds.length === 0) return null;
       const boxes = [];
-      for (const s of strokes) {
-        if (selectedSet.has(s.id)) boxes.push(getStrokeBBox(s));
-      }
-      for (const t of texts) {
-        if (selectedSet.has(t.id)) boxes.push(getTextBBox(t));
-      }
-      for (const img of images) {
-        if (selectedSet.has(img.id)) boxes.push(getImageBBox(img));
-      }
+      for (const s of strokes) if (selectedSet.has(s.id)) boxes.push(getStrokeBBox(s));
+      for (const t of texts) if (selectedSet.has(t.id)) boxes.push(getTextBBox(t));
+      for (const img of images) if (selectedSet.has(img.id)) boxes.push(getImageBBox(img));
+      for (const sh of shapes) if (selectedSet.has(sh.id)) boxes.push(getShapeBBox(sh));
       return unionBBoxes(boxes);
-    }, [selectedIds, selectedSet, strokes, texts, images]);
+    }, [selectedIds, selectedSet, strokes, texts, images, shapes]);
 
-    // Bind Konva Transformer to the selection bounding rect whenever selection changes
     useEffect(() => {
       const tr = transformerRef.current;
       const rectNode = selectionRectRef.current;
@@ -343,6 +422,12 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
     );
     const remoteCursorsRef = useRef<Map<string, RemoteCursor>>(new Map());
     const lassoPtsRef = useRef<Point2D[]>([]);
+    const shapeDraftRef = useRef<{
+      tool: ActiveTool;
+      start: Point2D;
+      end: Point2D;
+    } | null>(null);
+    const polygonVertsRef = useRef<Point2D[]>([]);
     const overlayRafRef = useRef<number | null>(null);
 
     const activeStrokeIdRef = useRef<string | null>(null);
@@ -375,7 +460,9 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       if (
         activeStrokesRef.current.size > 0 ||
         remoteCursorsRef.current.size > 0 ||
-        lassoPtsRef.current.length > 1
+        lassoPtsRef.current.length > 1 ||
+        shapeDraftRef.current ||
+        polygonVertsRef.current.length > 0
       ) {
         ctx.save();
         ctx.translate(vp.x, vp.y);
@@ -383,14 +470,72 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         for (const entry of activeStrokesRef.current.values()) {
           drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
         }
+
+        // Exact shape preview
+        if (shapeDraftRef.current) {
+          const { tool, start, end } = shapeDraftRef.current;
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = size;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.setLineDash([6 / Math.max(0.25, vp.zoom), 4 / Math.max(0.25, vp.zoom)]);
+          ctx.beginPath();
+          if (tool === 'shape-line') {
+            ctx.moveTo(start.x, start.y);
+            ctx.lineTo(end.x, end.y);
+          } else if (tool === 'shape-rect') {
+            ctx.rect(
+              Math.min(start.x, end.x),
+              Math.min(start.y, end.y),
+              Math.abs(end.x - start.x),
+              Math.abs(end.y - start.y),
+            );
+          } else if (tool === 'shape-circle') {
+            const r = Math.hypot(end.x - start.x, end.y - start.y);
+            ctx.arc(start.x, start.y, Math.max(1, r), 0, Math.PI * 2);
+          } else if (tool === 'shape-ellipse') {
+            const cx = (start.x + end.x) * 0.5;
+            const cy = (start.y + end.y) * 0.5;
+            ctx.ellipse(
+              cx,
+              cy,
+              Math.max(1, Math.abs(end.x - start.x) * 0.5),
+              Math.max(1, Math.abs(end.y - start.y) * 0.5),
+              0,
+              0,
+              Math.PI * 2,
+            );
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Polygon in-progress vertices
+        if (polygonVertsRef.current.length > 0) {
+          const pts = polygonVertsRef.current;
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = size;
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.stroke();
+          for (const v of pts) {
+            ctx.beginPath();
+            ctx.arc(v.x, v.y, 4 / Math.max(0.25, vp.zoom), 0, Math.PI * 2);
+            ctx.fillStyle = '#2563eb';
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+
         if (lassoPtsRef.current.length > 1) {
           const pts = lassoPtsRef.current;
           ctx.save();
           ctx.beginPath();
           ctx.moveTo(pts[0].x, pts[0].y);
-          for (let i = 1; i < pts.length; i += 1) {
-            ctx.lineTo(pts[i].x, pts[i].y);
-          }
+          for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
           ctx.closePath();
           ctx.fillStyle = 'rgba(37, 99, 235, 0.1)';
           ctx.fill();
@@ -406,10 +551,8 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         ctx.restore();
       }
       const elapsed = performance.now() - t0;
-      if (activeStrokesRef.current.size > 0) {
-        onActiveRenderTimeRef.current?.(elapsed);
-      }
-    }, []);
+      if (activeStrokesRef.current.size > 0) onActiveRenderTimeRef.current?.(elapsed);
+    }, [color, size]);
 
     const scheduleOverlayDraw = useCallback(() => {
       if (overlayRafRef.current !== null) return;
@@ -497,6 +640,12 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       flushRafRef.current = requestAnimationFrame(flushBatch);
     }, [flushBatch]);
 
+    const applyDrawingSnaps = (wx: number, wy: number): { x: number; y: number } => {
+      const inst = snapPointToInstruments(wx, wy, instrumentsRef.current, 18 / viewportRef.current.zoom);
+      if (inst.snappedTo) return { x: inst.x, y: inst.y };
+      return snapPointToGrid(wx, wy, snappingRef.current);
+    };
+
     const eraseAtScreenPoint = useCallback(
       (screenX: number, screenY: number) => {
         const world = screenToWorld(screenX, screenY, viewportRef.current);
@@ -522,8 +671,38 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       [activeTool, size, strokes, editableLayerIds, layers, onLocalErase, onLocalEraseArea],
     );
 
+    const finalizePolygon = useCallback(() => {
+      const verts = polygonVertsRef.current;
+      polygonVertsRef.current = [];
+      drawOverlayNow();
+      if (verts.length < 3) return;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const v of verts) {
+        if (v.x < minX) minX = v.x;
+        if (v.y < minY) minY = v.y;
+        if (v.x > maxX) maxX = v.x;
+        if (v.y > maxY) maxY = v.y;
+      }
+      onLocalShapeCreate({
+        id: createOperationId(),
+        kind: 'shape',
+        shapeType: 'polygon',
+        x: minX,
+        y: minY,
+        width: maxX - minX,
+        height: maxY - minY,
+        vertices: verts,
+        color,
+        strokeWidth: size,
+        fillColor: null,
+        opacity: 1,
+        rotation: 0,
+        layerId: activeLayerId,
+        createdAtMs: Date.now(),
+      });
+    }, [activeLayerId, color, size, onLocalShapeCreate, drawOverlayNow]);
+
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      // Let Konva Transformer handle drag/resize/rotate when interacting directly with selection box
       if (activeTool === 'lasso' && selectionBBox) {
         const rect = containerRef.current?.getBoundingClientRect();
         if (rect) {
@@ -553,20 +732,42 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
 
       if (e.button !== 0 || activeTool === 'pointer') return;
 
-      const world = screenToWorld(sx, sy, viewport);
+      const rawWorld = screenToWorld(sx, sy, viewport);
 
       if (activeTool === 'text') {
         if (!isActiveLayerEditable) return;
-        const hits = spatialIndex.queryPoint(world.x, world.y, 10 / viewport.zoom, editableLayerIds);
+        const hits = spatialIndex.queryPoint(rawWorld.x, rawWorld.y, 10 / viewport.zoom, editableLayerIds);
         const hitText = hits.find((h) => h.kind === 'text');
         const existing = hitText ? texts.find((t) => t.id === hitText.id) ?? null : null;
-        onRequestTextEdit(existing, world.x, world.y);
+        onRequestTextEdit(existing, rawWorld.x, rawWorld.y);
+        return;
+      }
+
+      if (activeTool === 'shape-polygon') {
+        if (!isActiveLayerEditable) return;
+        const snapped = applyDrawingSnaps(rawWorld.x, rawWorld.y);
+        const cur = polygonVertsRef.current;
+        if (cur.length >= 3 && Math.hypot(snapped.x - cur[0].x, snapped.y - cur[0].y) < 18 / viewport.zoom) {
+          finalizePolygon();
+          return;
+        }
+        cur.push(snapped);
+        drawOverlayNow();
+        return;
+      }
+
+      if (isShapeTool(activeTool)) {
+        if (!isActiveLayerEditable) return;
+        const snapped = applyDrawingSnaps(rawWorld.x, rawWorld.y);
+        shapeDraftRef.current = { tool: activeTool, start: snapped, end: snapped };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drawOverlayNow();
         return;
       }
 
       if (activeTool === 'lasso') {
         isLassoingRef.current = true;
-        lassoPtsRef.current = [{ x: world.x, y: world.y }];
+        lassoPtsRef.current = [{ x: rawWorld.x, y: rawWorld.y }];
         drawOverlayNow();
         e.currentTarget.setPointerCapture(e.pointerId);
         return;
@@ -582,10 +783,12 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       }
 
       if (!isActiveLayerEditable) return;
+      if (activeTool !== 'pen' && activeTool !== 'pencil' && activeTool !== 'highlighter') return;
 
+      const snapped = applyDrawingSnaps(rawWorld.x, rawWorld.y);
       const point: InkPoint = {
-        x: world.x,
-        y: world.y,
+        x: snapped.x,
+        y: snapped.y,
         p: e.pressure > 0 ? Math.min(1, e.pressure) : 0.5,
         t: Date.now(),
       };
@@ -623,9 +826,25 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         return;
       }
 
-      if (isLassoingRef.current) {
+      if (shapeDraftRef.current) {
         const w = screenToWorld(sx, sy, viewportRef.current);
-        lassoPtsRef.current.push(w);
+        const snappedEnd =
+          shapeDraftRef.current.tool === 'shape-line'
+            ? snapLineEndpoint(
+                shapeDraftRef.current.start.x,
+                shapeDraftRef.current.start.y,
+                w.x,
+                w.y,
+                snappingRef.current,
+              )
+            : applyDrawingSnaps(w.x, w.y);
+        shapeDraftRef.current.end = snappedEnd;
+        scheduleOverlayDraw();
+        return;
+      }
+
+      if (isLassoingRef.current) {
+        lassoPtsRef.current.push(screenToWorld(sx, sy, viewportRef.current));
         scheduleOverlayDraw();
         return;
       }
@@ -646,10 +865,11 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         if (isDuplicateSample(lastSampleRef.current, cur)) continue;
         lastSampleRef.current = cur;
 
-        const world = screenToWorld(ex, ey, viewportRef.current);
+        const w = screenToWorld(ex, ey, viewportRef.current);
+        const snapped = applyDrawingSnaps(w.x, w.y);
         const pt: InkPoint = {
-          x: world.x,
-          y: world.y,
+          x: snapped.x,
+          y: snapped.y,
           p: ev.pressure > 0 ? Math.min(1, ev.pressure) : 0.5,
           t: Date.now(),
         };
@@ -668,6 +888,89 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         panStateRef.current = null;
         return;
       }
+      if (shapeDraftRef.current) {
+        const draft = shapeDraftRef.current;
+        shapeDraftRef.current = null;
+        drawOverlayNow();
+
+        const { start, end, tool } = draft;
+        if (Math.hypot(end.x - start.x, end.y - start.y) < 4) return;
+        const now = Date.now();
+        if (tool === 'shape-line') {
+          onLocalShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'line',
+            x: Math.min(start.x, end.x),
+            y: Math.min(start.y, end.y),
+            width: Math.abs(end.x - start.x),
+            height: Math.abs(end.y - start.y),
+            vertices: [start, end],
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        } else if (tool === 'shape-rect') {
+          const w = Math.abs(end.x - start.x);
+          const h = Math.abs(end.y - start.y);
+          onLocalShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: Math.abs(w - h) < 8 ? 'square' : 'rectangle',
+            x: Math.min(start.x, end.x),
+            y: Math.min(start.y, end.y),
+            width: w,
+            height: h,
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        } else if (tool === 'shape-circle') {
+          const r = Math.hypot(end.x - start.x, end.y - start.y);
+          onLocalShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'circle',
+            x: start.x - r,
+            y: start.y - r,
+            width: r * 2,
+            height: r * 2,
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        } else if (tool === 'shape-ellipse') {
+          onLocalShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'ellipse',
+            x: Math.min(start.x, end.x),
+            y: Math.min(start.y, end.y),
+            width: Math.abs(end.x - start.x),
+            height: Math.abs(end.y - start.y),
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        }
+        return;
+      }
       if (isLassoingRef.current) {
         isLassoingRef.current = false;
         const poly = lassoPtsRef.current;
@@ -675,27 +978,22 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         drawOverlayNow();
 
         if (poly.length <= 4) {
-          // Click selection via spatial index
           const p = poly[0];
           if (p) {
             const hits = spatialIndex.queryPoint(p.x, p.y, 10 / viewport.zoom, editableLayerIds);
             const hit = hits[hits.length - 1];
             if (hit) {
-              if (e.shiftKey) {
-                const next = selectedIds.includes(hit.id)
-                  ? selectedIds.filter((id) => id !== hit.id)
-                  : [...selectedIds, hit.id];
-                onSelectionChange(next);
-              } else {
-                onSelectionChange([hit.id]);
-              }
-            } else if (!e.shiftKey) {
-              onSelectionChange([]);
-            }
+              onSelectionChange(
+                e.shiftKey
+                  ? selectedIds.includes(hit.id)
+                    ? selectedIds.filter((id) => id !== hit.id)
+                    : [...selectedIds, hit.id]
+                  : [hit.id],
+              );
+            } else if (!e.shiftKey) onSelectionChange([]);
           }
         } else {
-          const hits = spatialIndex.queryLasso(poly, editableLayerIds);
-          onSelectionChange(hits.map((h) => h.id));
+          onSelectionChange(spatialIndex.queryLasso(poly, editableLayerIds).map((h) => h.id));
         }
         return;
       }
@@ -712,10 +1010,11 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         const sy = e.clientY - rect.top;
         const cur = { x: sx, y: sy, t: e.timeStamp };
         if (!isDuplicateSample(lastSampleRef.current, cur)) {
-          const world = screenToWorld(sx, sy, viewportRef.current);
+          const w = screenToWorld(sx, sy, viewportRef.current);
+          const snapped = applyDrawingSnaps(w.x, w.y);
           const pt: InkPoint = {
-            x: world.x,
-            y: world.y,
+            x: snapped.x,
+            y: snapped.y,
             p: e.pressure > 0 ? Math.min(1, e.pressure) : 0.5,
             t: Date.now(),
           };
@@ -723,6 +1022,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           batchRef.current.push(pt);
         }
       }
+      const allPts = [...(activeStrokesRef.current.get(id)?.points ?? [])];
       activeStrokeIdRef.current = null;
       lastSampleRef.current = null;
       if (flushRafRef.current !== null) {
@@ -731,13 +1031,17 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       }
       const finalPts = batchRef.current;
       batchRef.current = [];
-      onLocalStrokeCommit(id, finalPts);
+      onLocalStrokeCommit(id, finalPts, allPts);
       requestAnimationFrame(() => {
         if (activeStrokesRef.current.delete(id)) drawOverlayNow();
       });
     };
 
     const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (activeTool === 'shape-polygon' && polygonVertsRef.current.length >= 3) {
+        finalizePolygon();
+        return;
+      }
       const rect = containerRef.current?.getBoundingClientRect();
       if (!rect) return;
       const w = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, viewport);
@@ -791,16 +1095,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       }
     };
 
-    // Screen position for floating selection action bar
-    const selectionBarPos = useMemo(() => {
-      if (!selectionBBox) return null;
-      const screen = worldToScreen(
-        (selectionBBox.minX + selectionBBox.maxX) * 0.5,
-        selectionBBox.minY,
-        viewport,
-      );
-      return { x: screen.x, y: Math.max(66, screen.y - 44) };
-    }, [selectionBBox, viewport]);
+    const fallbackLayerId = layers[0]?.id ?? 'layer-notes';
 
     const cursorStyle =
       activeTool === 'pan'
@@ -812,11 +1107,6 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
             : activeTool === 'pointer' || activeTool === 'lasso'
               ? 'default'
               : 'crosshair';
-
-    // Expose selection bar position through data attr? Better: rendered by parent? No, we can emit cleanly via CSS var or simply let parent render it with fixed bottom/top bar (or pass coords!).
-    void selectionBarPos;
-
-    const fallbackLayerId = layers[0]?.id ?? 'layer-notes';
 
     return (
       <div
@@ -847,18 +1137,19 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
             />
           </Layer>
 
-          {/* Render visible layers in exact z-order: images below strokes & text per layer */}
           {sortedLayers.map((layer) => {
             if (!layer.visible) return null;
             const layerImages = images.filter((img) => img.layerId === layer.id);
-            const layerStrokes = strokes.filter(
-              (s) => (s.layerId ?? fallbackLayerId) === layer.id,
-            );
+            const layerShapes = shapes.filter((sh) => sh.layerId === layer.id);
+            const layerStrokes = strokes.filter((s) => (s.layerId ?? fallbackLayerId) === layer.id);
             const layerTexts = texts.filter((t) => t.layerId === layer.id);
             return (
               <Layer key={layer.id} listening={false}>
                 {layerImages.map((img) => (
                   <CanvasImageItem key={img.id} image={img} />
+                ))}
+                {layerShapes.map((sh) => (
+                  <GeometricShapeItem key={sh.id} shape={sh} />
                 ))}
                 {layerStrokes.map((s) => (
                   <StrokeShape key={s.id} stroke={s} />
@@ -882,7 +1173,6 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
             );
           })}
 
-          {/* Selection & Transform Layer (Konva Transformer: move, resize, rotate) */}
           <Layer>
             {activeTool === 'lasso' && selectionBBox && (
               <>

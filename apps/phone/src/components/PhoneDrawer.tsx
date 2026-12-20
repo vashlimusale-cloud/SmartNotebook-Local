@@ -1,18 +1,32 @@
 import { useState } from 'react';
 import {
+  Circle,
+  Compass,
   Eye,
   EyeOff,
   Grid3X3,
   ImagePlus,
   Layers,
   Lock,
+  Minus,
   Monitor,
   Plus,
   RotateCcw,
+  Ruler,
+  Sparkles,
+  Square,
   Unlock,
   X,
 } from 'lucide-react';
-import type { CanvasBackground, InkStyle, LayerRecord } from '@smartnotebook/shared-protocol';
+import type {
+  ActiveTool,
+  CanvasBackground,
+  InkStyle,
+  InstrumentId,
+  InstrumentsState,
+  LayerRecord,
+  SnappingSettings,
+} from '@smartnotebook/shared-protocol';
 
 interface PhoneDrawerProps {
   open: boolean;
@@ -27,6 +41,12 @@ interface PhoneDrawerProps {
   onBackgroundChange: (bg: CanvasBackground) => void;
   inkStyle: InkStyle;
   onInkStyleChange: (style: InkStyle) => void;
+  instruments: InstrumentsState;
+  onToggleInstrument: (id: InstrumentId) => void;
+  snapping: SnappingSettings;
+  onSnappingChange: (next: SnappingSettings) => void;
+  activeTool: ActiveTool;
+  onSelectTool: (tool: ActiveTool) => void;
   doubleTapPanEnabled: boolean;
   onToggleDoubleTapPan: () => void;
   fullBoardView: boolean;
@@ -48,6 +68,12 @@ export function PhoneDrawer({
   onBackgroundChange,
   inkStyle,
   onInkStyleChange,
+  instruments,
+  onToggleInstrument,
+  snapping,
+  onSnappingChange,
+  activeTool,
+  onSelectTool,
   doubleTapPanEnabled,
   onToggleDoubleTapPan,
   fullBoardView,
@@ -143,6 +169,89 @@ export function PhoneDrawer({
               );
             })}
           </ul>
+        </section>
+
+        {/* Phase 3: Exact Shapes, Instruments & Snapping */}
+        <section className="pdrawer-sec">
+          <div className="pdrawer-label">
+            <Square size={13} /> Exact Shapes
+          </div>
+          <div className="pdrawer-shape-grid">
+            {(
+              [
+                ['shape-line', 'Line', Minus],
+                ['shape-rect', 'Rect', Square],
+                ['shape-circle', 'Circle', Circle],
+                ['shape-ellipse', 'Ellipse', Circle],
+              ] as const
+            ).map(([tool, label, Icon]) => (
+              <button
+                key={tool}
+                type="button"
+                className={`pdrawer-chip ${activeTool === tool ? 'active' : ''}`}
+                onClick={() => {
+                  onSelectTool(tool);
+                  onClose();
+                }}
+              >
+                <Icon size={13} /> {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="pdrawer-label" style={{ marginTop: 8 }}>
+            <Ruler size={13} /> Geometry Instruments
+          </div>
+          <div className="pdrawer-shape-grid">
+            {(
+              [
+                ['ruler', 'Ruler'],
+                ['protractor', 'Protractor'],
+                ['compass', 'Compass'],
+                ['setSquare45', '45° Sq'],
+                ['setSquare3060', '30-60°'],
+              ] as Array<[InstrumentId, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`pdrawer-chip ${instruments[id].visible ? 'active' : ''}`}
+                onClick={() => onToggleInstrument(id)}
+              >
+                {id === 'compass' ? <Compass size={12} /> : <Ruler size={12} />} {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="pdrawer-label" style={{ marginTop: 8 }}>
+            <Sparkles size={13} /> Snapping
+          </div>
+          <button
+            type="button"
+            className={`pdrawer-toggle-btn ${snapping.gridSnap ? 'active' : ''}`}
+            onClick={() => onSnappingChange({ ...snapping, gridSnap: !snapping.gridSnap })}
+          >
+            <span>Grid Snap</span>
+            <strong>{snapping.gridSnap ? 'ON' : 'OFF'}</strong>
+          </button>
+          <button
+            type="button"
+            className={`pdrawer-toggle-btn ${snapping.angleSnap ? 'active' : ''}`}
+            onClick={() => onSnappingChange({ ...snapping, angleSnap: !snapping.angleSnap })}
+          >
+            <span>Angle Snap ({snapping.angleStepDeg}°)</span>
+            <strong>{snapping.angleSnap ? 'ON' : 'OFF'}</strong>
+          </button>
+          <button
+            type="button"
+            className={`pdrawer-toggle-btn ${snapping.smartShapeSuggest ? 'active' : ''}`}
+            onClick={() =>
+              onSnappingChange({ ...snapping, smartShapeSuggest: !snapping.smartShapeSuggest })
+            }
+          >
+            <span>Smart Shape Suggest</span>
+            <strong>{snapping.smartShapeSuggest ? 'ON' : 'OFF'}</strong>
+          </button>
         </section>
 
         {/* Paper & Ink */}

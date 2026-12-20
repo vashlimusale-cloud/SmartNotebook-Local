@@ -8,13 +8,15 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Group, Image as KonvaImage, Layer, Line, Rect, Stage, Text } from 'react-konva';
+import { Ellipse, Group, Image as KonvaImage, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import {
   buildStrokeOutline,
+  createOperationId,
   drawActiveStroke2D,
   drawRemoteCursor2D,
   extractCoalescedSamples,
   getImageBBox,
+  getShapeBBox,
   getStrokeBBox,
   getTextBBox,
   getToolDefaultOpacity,
@@ -22,6 +24,9 @@ import {
   hitTestStroke,
   isDuplicateSample,
   screenToWorld,
+  snapLineEndpoint,
+  snapPointToGrid,
+  snapPointToInstruments,
   SpatialIndex,
   unionBBoxes,
   zoomAroundScreenPoint,
@@ -33,9 +38,12 @@ import {
   type ImageObject,
   type InkPoint,
   type InkStyle,
+  type InstrumentsState,
   type LayerRecord,
   type Point2D,
   type RemoteCursor,
+  type ShapeObject,
+  type SnappingSettings,
   type StrokeRecord,
   type TextObject,
   type ViewportState,
@@ -63,6 +71,69 @@ const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord
       listening={false}
       perfectDrawEnabled={false}
       globalCompositeOperation={stroke.tool === 'highlighter' ? 'multiply' : 'source-over'}
+    />
+  );
+});
+
+const GeometricShapeItem = memo(function GeometricShapeItem({ shape }: { shape: ShapeObject }) {
+  if (shape.shapeType === 'line' && shape.vertices && shape.vertices.length >= 2) {
+    return (
+      <Line
+        points={shape.vertices.flatMap((v) => [v.x, v.y])}
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        opacity={shape.opacity ?? 1}
+        lineCap="round"
+        lineJoin="round"
+        listening={false}
+      />
+    );
+  }
+  if (shape.shapeType === 'polygon' && shape.vertices && shape.vertices.length >= 3) {
+    return (
+      <Line
+        points={shape.vertices.flatMap((v) => [v.x, v.y])}
+        closed
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        fill={shape.fillColor ?? undefined}
+        opacity={shape.opacity ?? 1}
+        lineCap="round"
+        lineJoin="round"
+        listening={false}
+      />
+    );
+  }
+  if (shape.shapeType === 'circle' || shape.shapeType === 'ellipse') {
+    const rx = Math.max(1, shape.width * 0.5);
+    const ry = Math.max(1, shape.height * 0.5);
+    return (
+      <Ellipse
+        x={shape.x + rx}
+        y={shape.y + ry}
+        radiusX={rx}
+        radiusY={ry}
+        rotation={shape.rotation ?? 0}
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        fill={shape.fillColor ?? undefined}
+        opacity={shape.opacity ?? 1}
+        listening={false}
+      />
+    );
+  }
+  return (
+    <Rect
+      x={shape.x}
+      y={shape.y}
+      width={Math.max(1, shape.width)}
+      height={Math.max(1, shape.height)}
+      rotation={shape.rotation ?? 0}
+      stroke={shape.color}
+      strokeWidth={shape.strokeWidth}
+      fill={shape.fillColor ?? undefined}
+      opacity={shape.opacity ?? 1}
+      listening={false}
     />
   );
 });
@@ -194,6 +265,7 @@ export interface WritingPadProps {
   strokes: StrokeRecord[];
   texts: TextObject[];
   images: ImageObject[];
+  shapes: ShapeObject[];
   layers: LayerRecord[];
   activeLayerId: string;
   background: CanvasBackground;
@@ -206,6 +278,8 @@ export interface WritingPadProps {
   size: number;
   selectedIds: string[];
   onSelectionChange: (ids: string[]) => void;
+  instruments: InstrumentsState;
+  snapping: SnappingSettings;
   doubleTapPanEnabled: boolean;
   fullBoardView?: boolean;
   onDoubleTapToggleTool: () => void;
@@ -217,7 +291,8 @@ export interface WritingPadProps {
     point: InkPoint,
   ) => string;
   onStrokeAppend: (strokeId: string, points: InkPoint[]) => void;
-  onStrokeCommit: (strokeId: string, finalPoints: InkPoint[]) => void;
+  onStrokeCommit: (strokeId: string, finalPoints: InkPoint[], allPoints: InkPoint[]) => void;
+  onShapeCreate: (shape: ShapeObject) => void;
   onErase: (strokeIds: string[]) => void;
   onEraseArea: (cx: number, cy: number, radius: number) => void;
   onTransformSelected: (ids: string[], tx: AffineTransform) => void;
@@ -236,6 +311,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     strokes,
     texts,
     images,
+    shapes,
     layers,
     activeLayerId,
     background,
@@ -248,12 +324,15 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     size,
     selectedIds,
     onSelectionChange,
+    instruments,
+    snapping,
     doubleTapPanEnabled,
     fullBoardView = false,
     onDoubleTapToggleTool,
     onStrokeStart,
     onStrokeAppend,
     onStrokeCommit,
+    onShapeCreate,
     onErase,
     onEraseArea,
     onTransformSelected,
@@ -271,12 +350,16 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
   viewportRef.current = viewport;
   const dimsRef = useRef(dims);
   dimsRef.current = dims;
+  const instrumentsRef = useRef(instruments);
+  instrumentsRef.current = instruments;
+  const snappingRef = useRef(snapping);
+  snappingRef.current = snapping;
 
   const spatialIndex = useMemo(() => {
     const idx = new SpatialIndex();
-    idx.rebuild(strokes, texts, images, layers[0]?.id ?? 'layer-notes');
+    idx.rebuild(strokes, texts, images, layers[0]?.id ?? 'layer-notes', shapes);
     return idx;
-  }, [strokes, texts, images, layers]);
+  }, [strokes, texts, images, shapes, layers]);
 
   const sortedLayers = useMemo(() => [...layers].sort((a, b) => a.order - b.order), [layers]);
   const editableLayerIds = useMemo(
@@ -298,14 +381,18 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     for (const img of images) {
       if (selectedSet.has(img.id)) boxes.push(getImageBBox(img));
     }
+    for (const sh of shapes) {
+      if (selectedSet.has(sh.id)) boxes.push(getShapeBBox(sh));
+    }
     return unionBBoxes(boxes);
-  }, [selectedIds, selectedSet, strokes, texts, images]);
+  }, [selectedIds, selectedSet, strokes, texts, images, shapes]);
 
   const activeStrokesRef = useRef<Map<string, { data: ActiveStrokeRenderData; points: InkPoint[] }>>(
     new Map(),
   );
   const localPointerRef = useRef<RemoteCursor | null>(null);
   const lassoPtsRef = useRef<Point2D[]>([]);
+  const shapeDraftRef = useRef<{ tool: ActiveTool; start: Point2D; end: Point2D } | null>(null);
   const dragSelRef = useRef<{ startWorldX: number; startWorldY: number; dx: number; dy: number } | null>(
     null,
   );
@@ -373,6 +460,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       activeStrokesRef.current.size > 0 ||
       localPointerRef.current ||
       lassoPtsRef.current.length > 1 ||
+      shapeDraftRef.current ||
       (activeTool === 'lasso' && selectionBBox)
     ) {
       ctx.save();
@@ -380,6 +468,27 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       ctx.scale(vp.zoom, vp.zoom);
       for (const entry of activeStrokesRef.current.values()) {
         drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
+      }
+      if (shapeDraftRef.current) {
+        const { tool, start, end } = shapeDraftRef.current;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = size;
+        ctx.lineCap = 'round';
+        ctx.setLineDash([6 / vp.zoom, 4 / vp.zoom]);
+        ctx.beginPath();
+        if (tool === 'shape-line') {
+          ctx.moveTo(start.x, start.y);
+          ctx.lineTo(end.x, end.y);
+        } else if (tool === 'shape-rect') {
+          ctx.rect(Math.min(start.x, end.x), Math.min(start.y, end.y), Math.abs(end.x - start.x), Math.abs(end.y - start.y));
+        } else if (tool === 'shape-circle') {
+          ctx.arc(start.x, start.y, Math.max(1, Math.hypot(end.x - start.x, end.y - start.y)), 0, Math.PI * 2);
+        } else if (tool === 'shape-ellipse') {
+          ctx.ellipse((start.x + end.x) * 0.5, (start.y + end.y) * 0.5, Math.max(1, Math.abs(end.x - start.x) * 0.5), Math.max(1, Math.abs(end.y - start.y) * 0.5), 0, 0, Math.PI * 2);
+        }
+        ctx.stroke();
+        ctx.restore();
       }
       if (activeTool === 'lasso' && selectionBBox) {
         const dx = dragSelRef.current?.dx ?? 0;
@@ -423,7 +532,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       }
       ctx.restore();
     }
-  }, [activeTool, selectionBBox]);
+  }, [activeTool, selectionBBox, color, size]);
 
   const scheduleOverlayDraw = useCallback(() => {
     if (overlayRafRef.current !== null) return;
@@ -543,10 +652,12 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         if (isDuplicateSample(lastSampleRef.current, cur)) continue;
         lastSampleRef.current = cur;
 
-        const world = screenToWorld(sx, sy, viewportRef.current);
+        const w = screenToWorld(sx, sy, viewportRef.current);
+        const inst = snapPointToInstruments(w.x, w.y, instrumentsRef.current, 18 / viewportRef.current.zoom);
+        const snapped = inst.snappedTo ? { x: inst.x, y: inst.y } : snapPointToGrid(w.x, w.y, snappingRef.current);
         const pt: InkPoint = {
-          x: world.x,
-          y: world.y,
+          x: snapped.x,
+          y: snapped.y,
           p: ev.pressure > 0 ? Math.min(1, ev.pressure) : 0.5,
           t: Date.now(),
         };
@@ -586,12 +697,13 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     }
     const id = activeStrokeIdRef.current;
     if (id) {
+      const allPts = [...(activeStrokesRef.current.get(id)?.points ?? [])];
       const finalPts = batchRef.current;
       batchRef.current = [];
       activeStrokeIdRef.current = null;
       drawingPointerIdRef.current = null;
       lastSampleRef.current = null;
-      onStrokeCommit(id, finalPts);
+      onStrokeCommit(id, finalPts, allPts);
       requestAnimationFrame(() => {
         if (activeStrokesRef.current.delete(id)) drawOverlayNow();
       });
@@ -690,6 +802,15 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
       return;
     }
 
+    if (activeTool.startsWith('shape-')) {
+      if (!isActiveLayerEditable) return;
+      const inst = snapPointToInstruments(world.x, world.y, instrumentsRef.current, 18 / viewport.zoom);
+      const snapped = inst.snappedTo ? { x: inst.x, y: inst.y } : snapPointToGrid(world.x, world.y, snappingRef.current);
+      shapeDraftRef.current = { tool: activeTool, start: snapped, end: snapped };
+      drawOverlayNow();
+      return;
+    }
+
     if (activeTool === 'lasso') {
       // If tapping inside current selection box -> drag to move selected items!
       if (
@@ -738,6 +859,7 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
     }
 
     if (!isActiveLayerEditable) return;
+    if (activeTool !== 'pen' && activeTool !== 'pencil' && activeTool !== 'highlighter') return;
 
     drawingPointerIdRef.current = e.pointerId;
     const point: InkPoint = {
@@ -793,6 +915,17 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         y: zoomed.y + (midY - pinchRef.current.midY),
         zoom: zoomed.zoom,
       });
+      return;
+    }
+
+    if (shapeDraftRef.current) {
+      const w = screenToWorld(sx, sy, viewportRef.current);
+      const snappedEnd =
+        shapeDraftRef.current.tool === 'shape-line'
+          ? snapLineEndpoint(shapeDraftRef.current.start.x, shapeDraftRef.current.start.y, w.x, w.y, snappingRef.current)
+          : snapPointToGrid(w.x, w.y, snappingRef.current);
+      shapeDraftRef.current.end = snappedEnd;
+      scheduleOverlayDraw();
       return;
     }
 
@@ -856,6 +989,90 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
 
     if (pointersRef.current.size < 2) pinchRef.current = null;
 
+    if (shapeDraftRef.current && pointersRef.current.size === 0) {
+      const draft = shapeDraftRef.current;
+      shapeDraftRef.current = null;
+      drawOverlayNow();
+      const { start, end, tool } = draft;
+      if (Math.hypot(end.x - start.x, end.y - start.y) >= 4) {
+        const now = Date.now();
+        if (tool === 'shape-line') {
+          onShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'line',
+            x: Math.min(start.x, end.x),
+            y: Math.min(start.y, end.y),
+            width: Math.abs(end.x - start.x),
+            height: Math.abs(end.y - start.y),
+            vertices: [start, end],
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        } else if (tool === 'shape-rect') {
+          const w = Math.abs(end.x - start.x);
+          const h = Math.abs(end.y - start.y);
+          onShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: Math.abs(w - h) < 8 ? 'square' : 'rectangle',
+            x: Math.min(start.x, end.x),
+            y: Math.min(start.y, end.y),
+            width: w,
+            height: h,
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        } else if (tool === 'shape-circle') {
+          const r = Math.hypot(end.x - start.x, end.y - start.y);
+          onShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'circle',
+            x: start.x - r,
+            y: start.y - r,
+            width: r * 2,
+            height: r * 2,
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        } else if (tool === 'shape-ellipse') {
+          onShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'ellipse',
+            x: Math.min(start.x, end.x),
+            y: Math.min(start.y, end.y),
+            width: Math.abs(end.x - start.x),
+            height: Math.abs(end.y - start.y),
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: now,
+          });
+        }
+      }
+      return;
+    }
+
     if (dragSelRef.current && pointersRef.current.size === 0) {
       const drag = dragSelRef.current;
       dragSelRef.current = null;
@@ -917,12 +1134,13 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         flushFallbackTimerRef.current = null;
       }
       const id = activeStrokeIdRef.current;
+      const allPts = [...(activeStrokesRef.current.get(id)?.points ?? [])];
       const finalPts = batchRef.current;
       activeStrokeIdRef.current = null;
       drawingPointerIdRef.current = null;
       lastSampleRef.current = null;
       batchRef.current = [];
-      onStrokeCommit(id, finalPts);
+      onStrokeCommit(id, finalPts, allPts);
       onCursorHide();
       requestAnimationFrame(() => {
         if (activeStrokesRef.current.delete(id)) drawOverlayNow();
@@ -961,12 +1179,16 @@ export const WritingPad = forwardRef<PadActiveInkHandle, WritingPadProps>(functi
         {sortedLayers.map((layer) => {
           if (!layer.visible) return null;
           const layerImages = images.filter((img) => img.layerId === layer.id);
+          const layerShapes = shapes.filter((sh) => sh.layerId === layer.id);
           const layerStrokes = strokes.filter((s) => (s.layerId ?? fallbackLayerId) === layer.id);
           const layerTexts = texts.filter((t) => t.layerId === layer.id);
           return (
             <Layer key={layer.id} listening={false}>
               {layerImages.map((img) => (
                 <PadImageItem key={img.id} image={img} />
+              ))}
+              {layerShapes.map((sh) => (
+                <GeometricShapeItem key={sh.id} shape={sh} />
               ))}
               {layerStrokes.map((s) => (
                 <StrokeShape key={s.id} stroke={s} />

@@ -1,19 +1,25 @@
 import {
   Activity,
   BookOpen,
+  Compass,
   Grid3X3,
   Layers,
   QrCode,
+  Ruler,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   CanvasBackground,
   InkStyle,
+  InstrumentId,
+  InstrumentsState,
   NotebookStatusInfo,
   PairingInfo,
+  SnappingSettings,
 } from '@smartnotebook/shared-protocol';
 
 interface SidebarDrawerProps {
@@ -30,6 +36,10 @@ interface SidebarDrawerProps {
   onToggleLayers: () => void;
   showHud: boolean;
   onToggleHud: () => void;
+  instruments: InstrumentsState;
+  onToggleInstrument: (id: InstrumentId) => void;
+  snapping: SnappingSettings;
+  onSnappingChange: (next: SnappingSettings) => void;
   pairingInfo: PairingInfo | null;
   onOpenPairing: () => void;
   onRevokeDevice: (deviceId: string) => void;
@@ -49,6 +59,10 @@ export function SidebarDrawer({
   onToggleLayers,
   showHud,
   onToggleHud,
+  instruments,
+  onToggleInstrument,
+  snapping,
+  onSnappingChange,
   pairingInfo,
   onOpenPairing,
   onRevokeDevice,
@@ -122,6 +136,65 @@ export function SidebarDrawer({
                 {mode === 'crisp' ? 'Crisp' : 'Smooth'}
               </button>
             ))}
+          </div>
+        </section>
+
+        {/* Phase 3: Precision Instruments & Snapping */}
+        <section className="drawer-section">
+          <div className="drawer-label">
+            <Ruler size={13} /> Geometry Instruments
+          </div>
+          <div className="drawer-inst-grid">
+            {(
+              [
+                ['ruler', 'Ruler'],
+                ['protractor', 'Protractor'],
+                ['compass', 'Compass'],
+                ['setSquare45', '45° Square'],
+                ['setSquare3060', '30-60° Sq'],
+              ] as Array<[InstrumentId, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`drawer-chip-btn ${instruments[id].visible ? 'active' : ''}`}
+                onClick={() => onToggleInstrument(id)}
+              >
+                {id === 'compass' ? <Compass size={12} /> : <Ruler size={12} />} {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="drawer-label" style={{ marginTop: 8 }}>
+            <Sparkles size={13} /> Snapping & Smart Shapes
+          </div>
+          <div className="drawer-toggle-list">
+            <button
+              type="button"
+              className={`drawer-action-btn ${snapping.gridSnap ? 'active' : ''}`}
+              onClick={() => onSnappingChange({ ...snapping, gridSnap: !snapping.gridSnap })}
+            >
+              <span>Grid Snap ({snapping.gridStep}u)</span>
+              <span className="drawer-pill-tag">{snapping.gridSnap ? 'ON' : 'OFF'}</span>
+            </button>
+            <button
+              type="button"
+              className={`drawer-action-btn ${snapping.angleSnap ? 'active' : ''}`}
+              onClick={() => onSnappingChange({ ...snapping, angleSnap: !snapping.angleSnap })}
+            >
+              <span>Angle Snap ({snapping.angleStepDeg}°)</span>
+              <span className="drawer-pill-tag">{snapping.angleSnap ? 'ON' : 'OFF'}</span>
+            </button>
+            <button
+              type="button"
+              className={`drawer-action-btn ${snapping.smartShapeSuggest ? 'active' : ''}`}
+              onClick={() =>
+                onSnappingChange({ ...snapping, smartShapeSuggest: !snapping.smartShapeSuggest })
+              }
+            >
+              <span>Shape Suggestions</span>
+              <span className="drawer-pill-tag">{snapping.smartShapeSuggest ? 'ON' : 'OFF'}</span>
+            </button>
           </div>
         </section>
 

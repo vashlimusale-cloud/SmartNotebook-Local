@@ -14,6 +14,7 @@ import {
   Pencil,
   Redo2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Type,
   Undo2,
@@ -22,14 +23,17 @@ import {
 } from 'lucide-react';
 import {
   chunkPoints,
+  createDefaultInstrumentsState,
   createOperationId,
   DEFAULT_LAYER_ID,
+  DEFAULT_SNAPPING_SETTINGS,
   getToolDefaultOpacity,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
   parseServerMessage,
   PROTOCOL_VERSION,
+  recognizeShape,
   screenToWorld,
   unpackPoints,
   type ActiveTool,
@@ -40,7 +44,11 @@ import {
   type ImageObject,
   type InkPoint,
   type InkStyle,
+  type InstrumentId,
+  type InstrumentsState,
   type LayerRecord,
+  type ShapeObject,
+  type SnappingSettings,
   type StrokeRecord,
   type TextObject,
   type ViewportState,
@@ -146,6 +154,18 @@ export function App() {
   const [strokes, setStrokes] = useState<StrokeRecord[]>([]);
   const [texts, setTexts] = useState<TextObject[]>([]);
   const [images, setImages] = useState<ImageObject[]>([]);
+  const [shapes, setShapes] = useState<ShapeObject[]>([]);
+  const [instruments, setInstruments] = useState<InstrumentsState>(() =>
+    createDefaultInstrumentsState(),
+  );
+  const [snapping, setSnapping] = useState<SnappingSettings>(() => ({
+    ...DEFAULT_SNAPPING_SETTINGS,
+  }));
+  const [shapeSuggestion, setShapeSuggestion] = useState<{
+    strokeId: string;
+    shape: ShapeObject;
+    confidence: number;
+  } | null>(null);
   const [layers, setLayers] = useState<LayerRecord[]>([
     { id: DEFAULT_LAYER_ID, name: 'Notes', visible: true, locked: false, order: 0 },
   ]);
@@ -171,6 +191,7 @@ export function App() {
     setStrokes(docRef.current.getCommittedStrokes());
     setTexts(docRef.current.getTexts());
     setImages(docRef.current.getImages());
+    setShapes(docRef.current.getShapes());
     setLayers(docRef.current.getLayers());
     setActiveLayerId(docRef.current.getActiveLayerId());
     setBackground(snap.background);
@@ -327,6 +348,8 @@ export function App() {
             }
             seqRef.current = Math.max(msg.nextSequence, maxOutboxSeq + 1);
             docRef.current.loadSnapshot(msg.snapshot);
+            if (msg.instruments) setInstruments(msg.instruments);
+            if (msg.snapping) setSnapping(msg.snapping);
             activeInkRef.current?.clearAll();
             syncCommittedFromDoc();
             setStatusMsg(null);
@@ -434,6 +457,14 @@ export function App() {
           case 'canvas:background':
             docRef.current.setBackground(msg.background);
             syncCommittedFromDoc();
+            break;
+
+          case 'instruments:sync':
+            setInstruments(msg.instruments);
+            break;
+
+          case 'snapping:sync':
+            setSnapping(msg.settings);
             break;
 
           case 'history:sync':
@@ -633,7 +664,7 @@ export function App() {
   );
 
   const handleStrokeCommit = useCallback(
-    (strokeId: string, finalPoints: InkPoint[]) => {
+    (strokeId: string, finalPoints: InkPoint[], allPoints: InkPoint[]) => {
       const chunks = chunkPoints(finalPoints, MAX_APPEND_BATCH_SIZE);
       for (let i = 0; i < Math.max(0, chunks.length - 1); i += 1) {
         queueAndSend({
@@ -652,9 +683,57 @@ export function App() {
         strokeId,
         pts: tail ? packPoints(tail) : undefined,
       });
+
+      if (snapping.smartShapeSuggest && allPoints.length >= 2) {
+        const rec = recognizeShape(
+          allPoints,
+          { color, strokeWidth: size, opacity: 1, layerId: activeLayerId },
+          snapping,
+        );
+        if (rec.shape && rec.kind !== 'none') {
+          setShapeSuggestion({ strokeId, shape: rec.shape, confidence: rec.confidence });
+        } else {
+          setShapeSuggestion(null);
+        }
+      }
+    },
+    [syncCommittedFromDoc, queueAndSend, makeEnvelope, snapping, color, size, activeLayerId],
+  );
+
+  const handleShapeCreate = useCallback(
+    (shape: ShapeObject) => {
+      docRef.current.upsertShape(shape);
+      syncCommittedFromDoc();
+      queueAndSend({ type: 'shape:upsert', ...makeEnvelope(), shape });
     },
     [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
+
+  const handleAcceptShapeSuggestion = () => {
+    if (!shapeSuggestion) return;
+    const { strokeId, shape } = shapeSuggestion;
+    setShapeSuggestion(null);
+    queueAndSend({ type: 'shape:convert-stroke', ...makeEnvelope(), strokeId, shape });
+  };
+
+  const handleToggleInstrument = (instrumentId: InstrumentId) => {
+    setInstruments((prev) => {
+      const next = { ...prev[instrumentId], visible: !prev[instrumentId].visible };
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'instrument:update', instrumentId, state: next }));
+      }
+      return { ...prev, [instrumentId]: next };
+    });
+  };
+
+  const handleSnappingChange = (next: SnappingSettings) => {
+    setSnapping(next);
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'snapping:update', settings: next }));
+    }
+  };
 
   const handleErase = useCallback(
     (strokeIds: string[]) => {
@@ -807,6 +886,7 @@ export function App() {
           strokes={strokes}
           texts={texts}
           images={images}
+          shapes={shapes}
           layers={layers}
           activeLayerId={activeLayerId}
           background={background}
@@ -819,6 +899,8 @@ export function App() {
           size={size}
           selectedIds={selectedIds}
           onSelectionChange={setSelectedIds}
+          instruments={instruments}
+          snapping={snapping}
           doubleTapPanEnabled={doubleTapPanEnabled}
           fullBoardView={fullBoardView}
           onDoubleTapToggleTool={() =>
@@ -827,6 +909,7 @@ export function App() {
           onStrokeStart={handleStrokeStart}
           onStrokeAppend={handleStrokeAppend}
           onStrokeCommit={handleStrokeCommit}
+          onShapeCreate={handleShapeCreate}
           onErase={handleErase}
           onEraseArea={handleEraseArea}
           onTransformSelected={handleTransformSelected}
@@ -875,6 +958,19 @@ export function App() {
           </div>
         )}
 
+        {shapeSuggestion && !fullscreenChromeHidden && (
+          <div className="pad-suggest-pill">
+            <Sparkles size={13} />
+            <span>{shapeSuggestion.shape.shapeType}?</span>
+            <button type="button" className="pad-sug-ok" onClick={handleAcceptShapeSuggestion}>
+              Convert
+            </button>
+            <button type="button" onClick={() => setShapeSuggestion(null)}>
+              Keep
+            </button>
+          </div>
+        )}
+
         {selectedIds.length > 0 && activeTool === 'lasso' && !fullscreenChromeHidden && (
           <div className="pad-sel-pill">
             <span>{selectedIds.length} sel</span>
@@ -912,6 +1008,12 @@ export function App() {
         }}
         inkStyle={inkStyle}
         onInkStyleChange={setInkStyle}
+        instruments={instruments}
+        onToggleInstrument={handleToggleInstrument}
+        snapping={snapping}
+        onSnappingChange={handleSnappingChange}
+        activeTool={activeTool}
+        onSelectTool={setActiveTool}
         doubleTapPanEnabled={doubleTapPanEnabled}
         onToggleDoubleTapPan={() => setDoubleTapPanEnabled((v) => !v)}
         fullBoardView={fullBoardView}

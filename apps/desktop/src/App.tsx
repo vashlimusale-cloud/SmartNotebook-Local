@@ -2,23 +2,28 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronUp,
+  Circle,
   CircleSlash,
   ClipboardPaste,
   Copy,
   Eraser,
   Hand,
+  Hexagon,
   Highlighter,
   ImagePlus,
   Lasso,
   Maximize,
   Maximize2,
   Menu,
+  Minus,
   MousePointer2,
   Pen,
   Pencil,
   QrCode,
   Redo2,
   ShieldAlert,
+  Sparkles,
+  Square,
   Trash2,
   Type,
   Undo2,
@@ -28,12 +33,15 @@ import {
 import {
   chunkPoints,
   clampZoom,
+  createDefaultInstrumentsState,
   createOperationId,
   DEFAULT_LAYER_ID,
+  DEFAULT_SNAPPING_SETTINGS,
   getToolDefaultOpacity,
   MAX_APPEND_BATCH_SIZE,
   NotebookDocument,
   packPoints,
+  recognizeShape,
   screenToWorld,
   unpackPoints,
   worldToScreen,
@@ -45,16 +53,21 @@ import {
   type ImageObject,
   type InkPoint,
   type InkStyle,
+  type InstrumentId,
+  type InstrumentsState,
   type LayerRecord,
   type NotebookStatusInfo,
   type PairingInfo,
   type PairingRequestInfo,
   type PhoneFrame,
   type ServerMessage,
+  type ShapeObject,
+  type SnappingSettings,
   type StrokeRecord,
   type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { InstrumentsOverlay } from './components/InstrumentsOverlay';
 import { LatencyHud } from './components/LatencyHud';
 import { LayersPanel } from './components/LayersPanel';
 import { NotebookMenu } from './components/NotebookMenu';
@@ -92,6 +105,18 @@ export function App() {
   const [strokes, setStrokes] = useState<StrokeRecord[]>([]);
   const [texts, setTexts] = useState<TextObject[]>([]);
   const [images, setImages] = useState<ImageObject[]>([]);
+  const [shapes, setShapes] = useState<ShapeObject[]>([]);
+  const [instruments, setInstruments] = useState<InstrumentsState>(() =>
+    createDefaultInstrumentsState(),
+  );
+  const [snapping, setSnapping] = useState<SnappingSettings>(() => ({
+    ...DEFAULT_SNAPPING_SETTINGS,
+  }));
+  const [shapeSuggestion, setShapeSuggestion] = useState<{
+    strokeId: string;
+    shape: ShapeObject;
+    confidence: number;
+  } | null>(null);
   const [layers, setLayers] = useState<LayerRecord[]>([
     { id: DEFAULT_LAYER_ID, name: 'Notes', visible: true, locked: false, order: 0 },
   ]);
@@ -125,6 +150,7 @@ export function App() {
     setStrokes(docRef.current.getCommittedStrokes());
     setTexts(docRef.current.getTexts());
     setImages(docRef.current.getImages());
+    setShapes(docRef.current.getShapes());
     setLayers(docRef.current.getLayers());
     setActiveLayerId(docRef.current.getActiveLayerId());
     setBackground(snap.background);
@@ -182,6 +208,8 @@ export function App() {
               setPendingRequests(msg.pairing.pendingRequests ?? []);
             }
             if (msg.notebook) setNotebookStatus(msg.notebook);
+            if (msg.instruments) setInstruments(msg.instruments);
+            if (msg.snapping) setSnapping(msg.snapping);
             activeInkRef.current?.clearAll();
             syncCommittedFromDoc();
             break;
@@ -221,6 +249,14 @@ export function App() {
 
           case 'notebook:status':
             setNotebookStatus(msg.notebook);
+            break;
+
+          case 'instruments:sync':
+            setInstruments(msg.instruments);
+            break;
+
+          case 'snapping:sync':
+            setSnapping(msg.settings);
             break;
 
           case 'cursor:move':
@@ -541,7 +577,7 @@ export function App() {
   }, []);
 
   const handleLocalStrokeCommit = useCallback(
-    (strokeId: string, finalPoints: InkPoint[]) => {
+    (strokeId: string, finalPoints: InkPoint[], allPoints: InkPoint[]) => {
       const chunks = chunkPoints(finalPoints, MAX_APPEND_BATCH_SIZE);
       for (let i = 0; i < Math.max(0, chunks.length - 1); i += 1) {
         const env = clientRef.current?.nextOp();
@@ -566,9 +602,74 @@ export function App() {
           pts: tail ? packPoints(tail) : undefined,
         });
       }
+
+      // Non-destructive offline shape suggestion (raw ink is ALWAYS preserved unless user clicks Convert!)
+      if (snapping.smartShapeSuggest && allPoints.length >= 2) {
+        const rec = recognizeShape(
+          allPoints,
+          { color, strokeWidth: size, opacity: 1, layerId: activeLayerId },
+          snapping,
+        );
+        if (rec.shape && rec.kind !== 'none') {
+          setShapeSuggestion({ strokeId, shape: rec.shape, confidence: rec.confidence });
+        } else {
+          setShapeSuggestion(null);
+        }
+      }
+    },
+    [syncCommittedFromDoc, snapping, color, size, activeLayerId],
+  );
+
+  const handleLocalShapeCreate = useCallback(
+    (shape: ShapeObject) => {
+      docRef.current.upsertShape(shape);
+      syncCommittedFromDoc();
+      const env = clientRef.current?.nextOp();
+      if (env) {
+        clientRef.current?.sendRaw({ type: 'shape:upsert', ...env, shape });
+      }
     },
     [syncCommittedFromDoc],
   );
+
+  const handleAcceptShapeSuggestion = () => {
+    if (!shapeSuggestion) return;
+    const { strokeId, shape } = shapeSuggestion;
+    setShapeSuggestion(null);
+    const env = clientRef.current?.nextOp();
+    if (env) {
+      clientRef.current?.sendRaw({
+        type: 'shape:convert-stroke',
+        ...env,
+        strokeId,
+        shape,
+      });
+    }
+  };
+
+  const handleInstrumentUpdate = useCallback(
+    (instrumentId: InstrumentId, state: InstrumentsState[InstrumentId]) => {
+      setInstruments((prev) => ({ ...prev, [instrumentId]: state }));
+      clientRef.current?.sendRaw({ type: 'instrument:update', instrumentId, state });
+    },
+    [],
+  );
+
+  const handleToggleInstrument = useCallback(
+    (instrumentId: InstrumentId) => {
+      setInstruments((prev) => {
+        const next = { ...prev[instrumentId], visible: !prev[instrumentId].visible };
+        clientRef.current?.sendRaw({ type: 'instrument:update', instrumentId, state: next });
+        return { ...prev, [instrumentId]: next };
+      });
+    },
+    [],
+  );
+
+  const handleSnappingChange = useCallback((next: SnappingSettings) => {
+    setSnapping(next);
+    clientRef.current?.sendRaw({ type: 'snapping:update', settings: next });
+  }, []);
 
   const handleLocalErase = useCallback(
     (strokeIds: string[]) => {
@@ -715,6 +816,7 @@ export function App() {
         strokes={strokes}
         texts={texts}
         images={images}
+        shapes={shapes}
         layers={layers}
         activeLayerId={activeLayerId}
         background={background}
@@ -726,16 +828,61 @@ export function App() {
         size={size}
         selectedIds={selectedIds}
         onSelectionChange={setSelectedIds}
+        instruments={instruments}
+        snapping={snapping}
         phoneFrames={Array.from(phoneFrames.values())}
         onActiveRenderTime={handleActiveRenderTime}
         onLocalStrokeStart={handleLocalStrokeStart}
         onLocalStrokeAppend={handleLocalStrokeAppend}
         onLocalStrokeCommit={handleLocalStrokeCommit}
+        onLocalShapeCreate={handleLocalShapeCreate}
         onLocalErase={handleLocalErase}
         onLocalEraseArea={handleLocalEraseArea}
         onTransformSelected={handleTransformSelected}
         onRequestTextEdit={handleRequestTextEdit}
       />
+
+      <InstrumentsOverlay
+        instruments={instruments}
+        viewport={viewport}
+        snapping={snapping}
+        onUpdate={handleInstrumentUpdate}
+        onCompassDrawCircle={(cx, cy, radius) =>
+          handleLocalShapeCreate({
+            id: createOperationId(),
+            kind: 'shape',
+            shapeType: 'circle',
+            x: cx - radius,
+            y: cy - radius,
+            width: radius * 2,
+            height: radius * 2,
+            color,
+            strokeWidth: size,
+            fillColor: null,
+            opacity: 1,
+            rotation: 0,
+            layerId: activeLayerId,
+            createdAtMs: Date.now(),
+          })
+        }
+      />
+
+      {/* Non-destructive Smart Shape Suggestion Pill */}
+      {shapeSuggestion && !fullscreenChromeHidden && (
+        <div className="shape-suggest-pill" role="status">
+          <Sparkles size={14} />
+          <span>
+            Convert to <strong>{shapeSuggestion.shape.shapeType}</strong> (
+            {Math.round(shapeSuggestion.confidence * 100)}%)?
+          </span>
+          <button type="button" className="sug-convert" onClick={handleAcceptShapeSuggestion}>
+            Convert
+          </button>
+          <button type="button" className="sug-keep" onClick={() => setShapeSuggestion(null)}>
+            Keep Ink
+          </button>
+        </div>
+      )}
 
       {/* Inline Editable Text Overlay */}
       {textEditor && (
@@ -951,6 +1098,38 @@ export function App() {
             </button>
             <button
               type="button"
+              className={`tool-btn ${activeTool === 'shape-line' ? 'active' : ''}`}
+              onClick={() => setActiveTool('shape-line')}
+              title="Line"
+            >
+              <Minus size={17} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'shape-rect' ? 'active' : ''}`}
+              onClick={() => setActiveTool('shape-rect')}
+              title="Rectangle / Square"
+            >
+              <Square size={16} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'shape-circle' ? 'active' : ''}`}
+              onClick={() => setActiveTool('shape-circle')}
+              title="Circle"
+            >
+              <Circle size={16} />
+            </button>
+            <button
+              type="button"
+              className={`tool-btn ${activeTool === 'shape-polygon' ? 'active' : ''}`}
+              onClick={() => setActiveTool('shape-polygon')}
+              title="Polygon (click vertices, dbl-click to close)"
+            >
+              <Hexagon size={16} />
+            </button>
+            <button
+              type="button"
               className="tool-btn"
               onClick={() => fileInputRef.current?.click()}
               title="Import Image (PNG/JPG/WebP) or Ctrl+V paste"
@@ -1104,6 +1283,10 @@ export function App() {
         onToggleLayers={() => setShowLayers((v) => !v)}
         showHud={showHud}
         onToggleHud={() => setShowHud((v) => !v)}
+        instruments={instruments}
+        onToggleInstrument={handleToggleInstrument}
+        snapping={snapping}
+        onSnappingChange={handleSnappingChange}
         pairingInfo={pairingInfo}
         onOpenPairing={() => setShowPairing(true)}
         onRevokeDevice={(deviceId) => clientRef.current?.revokeDevice(deviceId)}

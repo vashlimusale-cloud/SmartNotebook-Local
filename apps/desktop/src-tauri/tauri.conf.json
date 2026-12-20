@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SmartNotebook",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.smartnotebook.local",
   "build": {
     "beforeDevCommand": "pnpm build:protocol && pnpm build:phone && pnpm build:desktop && pnpm build:server",
@@ -13,25 +13,41 @@
     "windows": [
       {
         "title": "SmartNotebook — Local Smartboard",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 900,
-        "minHeight": 600,
+        "width": 1366,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
         "resizable": true,
         "fullscreen": false
       }
     ],
     "security": {
-      "csp": "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' http://127.0.0.1:4321 ws://127.0.0.1:4321 http://localhost:4321 ws://localhost:4321; img-src 'self' data: blob: http://127.0.0.1:4321 http://localhost:4321;"
+      "csp": "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; connect-src 'self' http://127.0.0.1:4321 ws://127.0.0.1:4321 http://localhost:4321 ws://localhost:4321; img-src 'self' data: blob: http://127.0.0.1:4321 http://localhost:4321; font-src 'self' data:;"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "category": "Education",
+    "shortDescription": "Offline-first local smartboard and Android LAN writing pad",
+    "longDescription": "SmartNotebook turns a Windows laptop into an authoritative local smartboard canvas paired over local Wi-Fi or Mobile Hotspot with an Android writing pad, with offline SQLite/WAL persistence, geometry instruments, page frames, vector PDF import/export, and immutable backups.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
   }
 }

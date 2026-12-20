@@ -1,6 +1,6 @@
 [package]
 name = "smartnotebook-desktop"
-version = "0.1.0"
+version = "1.0.0"
 description = "SmartNotebook — Windows Authoritative Local Smartboard Host (Tauri 2)"
 authors = ["SmartNotebook Contributors"]
 edition = "2021"

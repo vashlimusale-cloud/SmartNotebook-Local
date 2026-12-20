@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Serialize;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Manager, RunEvent, State};
 
 const DEFAULT_PORT: u16 = 4321;
@@ -23,11 +24,35 @@ pub struct HostInfo {
     pub running: bool,
     pub health_url: String,
     pub data_dir: String,
+    pub version: String,
+}
+
+fn resolve_host_port(env_val: Option<&str>) -> u16 {
+    env_val
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_PORT)
+}
+
+fn build_shutdown_http_request(port: u16) -> String {
+    format!(
+        "POST /api/internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
 }
 
 fn is_port_listening(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+fn request_graceful_shutdown(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let req = build_shutdown_http_request(port);
+        return stream.write_all(req.as_bytes()).is_ok();
+    }
+    false
 }
 
 fn resolve_server_script() -> Option<PathBuf> {
@@ -55,6 +80,7 @@ fn spawn_host_process(server_script: &PathBuf, data_dir: &PathBuf, port: u16) ->
     cmd.arg(server_script)
         .env("PORT", port.to_string())
         .env("SMARTNOTEBOOK_DATA_DIR", data_dir)
+        .env("SMARTNOTEBOOK_NO_QR", "1")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
@@ -72,6 +98,16 @@ fn spawn_host_process(server_script: &PathBuf, data_dir: &PathBuf, port: u16) ->
 fn stop_child(supervisor: &HostSupervisor) {
     if let Ok(mut guard) = supervisor.child.lock() {
         if let Some(mut child) = guard.take() {
+            // Request clean WAL compaction + SQLite close over loopback before force-killing
+            if request_graceful_shutdown(supervisor.port) {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -92,6 +128,7 @@ fn get_host_info(supervisor: State<'_, HostSupervisor>) -> HostInfo {
         running,
         health_url: format!("http://127.0.0.1:{}/api/health", supervisor.port),
         data_dir,
+        version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 
@@ -113,14 +150,21 @@ fn restart_host(supervisor: State<'_, HostSupervisor>) -> Result<HostInfo, Strin
 
     let child = spawn_host_process(&script, &data_dir, supervisor.port)?;
     *supervisor.child.lock().map_err(|_| "Mutex poisoned")? = Some(child);
+    for _ in 0..20 {
+        if is_port_listening(supervisor.port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
     Ok(get_host_info(supervisor))
 }
 
 fn main() {
     let data_dir_override = std::env::var("SMARTNOTEBOOK_DATA_DIR").ok().map(PathBuf::from);
+    let port = resolve_host_port(std::env::var("PORT").ok().as_deref());
     let supervisor = HostSupervisor {
         child: Mutex::new(None),
-        port: DEFAULT_PORT,
+        port,
         server_script: Mutex::new(resolve_server_script()),
         data_dir: Mutex::new(data_dir_override),
     };
@@ -142,7 +186,7 @@ fn main() {
                 *g = Some(resolved_data_dir.clone());
             }
 
-            // Only spawn a supervised host if port 4321 isn't already running
+            // Only spawn a supervised host if the configured port isn't already running
             if !is_port_listening(state.port) {
                 if let Some(script) = state.server_script.lock().ok().and_then(|g| g.clone()) {
                     match spawn_host_process(&script, &resolved_data_dir, state.port) {
@@ -150,7 +194,7 @@ fn main() {
                             if let Ok(mut g) = state.child.lock() {
                                 *g = Some(child);
                             }
-                            for _ in 0..20 {
+                            for _ in 0..30 {
                                 if is_port_listening(state.port) {
                                     break;
                                 }
@@ -169,7 +213,15 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building SmartNotebook Tauri application")
         .run(|app_handle, event| {
-            if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            if matches!(
+                event,
+                RunEvent::Exit
+                    | RunEvent::ExitRequested { .. }
+                    | RunEvent::WindowEvent {
+                        event: tauri::WindowEvent::CloseRequested { .. },
+                        ..
+                    }
+            ) {
                 let state = app_handle.state::<HostSupervisor>();
                 stop_child(&state);
             }
@@ -182,8 +234,24 @@ mod tests {
 
     #[test]
     fn reports_unreachable_ephemeral_port() {
-        // Port 1 is closed for normal local listeners
         assert!(!is_port_listening(1));
+    }
+
+    #[test]
+    fn resolves_host_port_with_safe_fallback() {
+        assert_eq!(resolve_host_port(None), DEFAULT_PORT);
+        assert_eq!(resolve_host_port(Some("")), DEFAULT_PORT);
+        assert_eq!(resolve_host_port(Some("0")), DEFAULT_PORT);
+        assert_eq!(resolve_host_port(Some("invalid")), DEFAULT_PORT);
+        assert_eq!(resolve_host_port(Some("4555")), 4555);
+    }
+
+    #[test]
+    fn formats_loopback_shutdown_request() {
+        let req = build_shutdown_http_request(4321);
+        assert!(req.starts_with("POST /api/internal/shutdown HTTP/1.1\r\n"));
+        assert!(req.contains("Host: 127.0.0.1:4321\r\n"));
+        assert!(req.ends_with("\r\n\r\n"));
     }
 
     #[test]
@@ -193,8 +261,10 @@ mod tests {
             running: true,
             health_url: format!("http://127.0.0.1:{}/api/health", DEFAULT_PORT),
             data_dir: "C:\\data".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         };
         assert_eq!(info.port, 4321);
+        assert_eq!(info.version, "1.0.0");
         assert!(info.running);
         assert!(info.health_url.ends_with("/api/health"));
     }

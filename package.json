@@ -1,8 +1,8 @@
 {
   "name": "smartnotebook-local",
   "private": true,
-  "version": "0.0.0-phase0",
-  "description": "SmartNotebook — Windows authoritative local smartboard + Android LAN writing pad",
+  "version": "1.0.0",
+  "description": "SmartNotebook \u2014 Windows authoritative local smartboard + Android LAN writing pad",
   "packageManager": "pnpm@11.9.0",
   "engines": {
     "node": ">=22.0.0"
@@ -19,9 +19,12 @@
     "typecheck": "pnpm -r typecheck",
     "tauri:check": "cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml",
     "tauri:test": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
-    "tauri:run": "pnpm build && cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml"
+    "tauri:run": "pnpm build && cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "test:e2e": "playwright test",
+    "release:win": "pnpm build && pnpm --dir apps/desktop dlx @tauri-apps/cli@2 build --bundles nsis,msi"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "typescript": "^5.8.3",
     "vitest": "^3.1.2"
   }

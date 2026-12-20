@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1 as const;
-export const DOCUMENT_SCHEMA_VERSION = 4 as const;
+export const DOCUMENT_SCHEMA_VERSION = 5 as const;
 export const DEFAULT_LAYER_ID = 'layer-notes' as const;
 export const MAX_APPEND_BATCH_SIZE = 128;
 export const DEFAULT_WORLD_FRAME = { width: 1280, height: 720 } as const;
@@ -284,6 +284,63 @@ export const DocumentSnapshotSchema = z.object({
 });
 export type DocumentSnapshot = z.infer<typeof DocumentSnapshotSchema>;
 
+// Phase 6: Notebook Library, Custom Covers, Folders/Tags, Archive/Trash, Search & Offline PDF Import
+export const CoverPresetSchema = z.enum([
+  'classic-blue',
+  'emerald',
+  'amber',
+  'rose',
+  'slate',
+  'indigo',
+  'plum',
+  'teal',
+]);
+export type CoverPreset = z.infer<typeof CoverPresetSchema>;
+
+export const CoverPatternSchema = z.enum(['solid', 'gradient', 'grid', 'dots', 'ruled']);
+export type CoverPattern = z.infer<typeof CoverPatternSchema>;
+
+export const NotebookCoverStyleSchema = z.object({
+  preset: CoverPresetSchema.default('classic-blue'),
+  pattern: CoverPatternSchema.default('gradient'),
+  icon: z.string().trim().min(1).max(12).default('📘'),
+  customCoverAssetUrl: z.string().max(512).nullable().optional(),
+});
+export type NotebookCoverStyle = z.infer<typeof NotebookCoverStyleSchema>;
+
+export const NotebookFolderSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().trim().min(1).max(64),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#2563eb'),
+  icon: z.string().trim().min(1).max(12).default('📁'),
+  createdAtMs: z.number().finite(),
+});
+export type NotebookFolder = z.infer<typeof NotebookFolderSchema>;
+
+export const SearchHitSchema = z.object({
+  kind: z.enum(['notebook', 'frame', 'text']),
+  notebookId: z.string().min(1),
+  notebookTitle: z.string().min(1),
+  folderName: z.string().nullable().optional(),
+  snippet: z.string(),
+  frameId: z.string().nullable().optional(),
+  x: z.number().finite().nullable().optional(),
+  y: z.number().finite().nullable().optional(),
+  updatedAtMs: z.number().finite(),
+});
+export type SearchHit = z.infer<typeof SearchHitSchema>;
+
+export const PdfImportedPageSchema = z.object({
+  assetId: z.string().min(1),
+  url: z.string().min(1),
+  widthPx: z.number().finite().positive(),
+  heightPx: z.number().finite().positive(),
+  worldWidth: z.number().finite().positive(),
+  worldHeight: z.number().finite().positive(),
+  title: z.string().trim().min(1).max(80),
+});
+export type PdfImportedPage = z.infer<typeof PdfImportedPageSchema>;
+
 export const NotebookSummarySchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1).max(120),
@@ -292,13 +349,21 @@ export const NotebookSummarySchema = z.object({
   lastOpenedAtMs: z.number().finite(),
   revision: z.number().int().nonnegative(),
   strokeCount: z.number().int().nonnegative(),
+  frameCount: z.number().int().nonnegative().optional(),
   isActive: z.boolean(),
+  folderId: z.string().nullable().optional(),
+  tags: z.array(z.string()).optional(),
+  isFavorite: z.boolean().optional(),
+  cover: NotebookCoverStyleSchema.optional(),
+  archivedAtMs: z.number().finite().nullable().optional(),
+  deletedAtMs: z.number().finite().nullable().optional(),
 });
 export type NotebookSummary = z.infer<typeof NotebookSummarySchema>;
 
 export const NotebookStatusInfoSchema = z.object({
   activeNotebook: NotebookSummarySchema,
   notebooks: z.array(NotebookSummarySchema),
+  folders: z.array(NotebookFolderSchema).optional(),
   saveStatus: SaveStatusSchema,
   recoveredFromCrash: z.boolean(),
   lastSavedAtMs: z.number().finite().nullable(),
@@ -717,6 +782,60 @@ export const BackupDriveDisconnectSchema = z.object({
   ...OperationEnvelope,
 });
 
+
+// Phase 6: Library Metadata, Archive/Trash, Folders & Offline PDF Import Messages
+export const NotebookUpdateMetaSchema = z.object({
+  type: z.literal('notebook:update-meta'),
+  ...OperationEnvelope,
+  notebookId: z.string().min(1),
+  title: z.string().trim().min(1).max(120).optional(),
+  folderId: z.string().nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(32)).max(20).optional(),
+  isFavorite: z.boolean().optional(),
+  cover: NotebookCoverStyleSchema.optional(),
+});
+
+export const NotebookArchiveSchema = z.object({
+  type: z.literal('notebook:archive'),
+  ...OperationEnvelope,
+  notebookId: z.string().min(1),
+  archived: z.boolean(),
+});
+
+export const NotebookTrashSchema = z.object({
+  type: z.literal('notebook:trash'),
+  ...OperationEnvelope,
+  notebookId: z.string().min(1),
+  trashed: z.boolean(),
+});
+
+export const NotebookDeletePermanentSchema = z.object({
+  type: z.literal('notebook:delete-permanent'),
+  ...OperationEnvelope,
+  notebookId: z.string().min(1),
+});
+
+export const FolderCreateSchema = z.object({
+  type: z.literal('folder:create'),
+  ...OperationEnvelope,
+  name: z.string().trim().min(1).max(64),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#2563eb'),
+  icon: z.string().trim().min(1).max(12).default('📁'),
+});
+
+export const FolderDeleteSchema = z.object({
+  type: z.literal('folder:delete'),
+  ...OperationEnvelope,
+  folderId: z.string().min(1),
+});
+
+export const PdfImportPagesSchema = z.object({
+  type: z.literal('pdf:import-pages'),
+  ...OperationEnvelope,
+  pdfName: z.string().trim().min(1).max(120),
+  pages: z.array(PdfImportedPageSchema).min(1).max(200),
+});
+
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   SessionHelloSchema,
   StrokeStartSchema,
@@ -763,6 +882,13 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   BackupPolicyUpdateSchema,
   BackupDriveSyncNowSchema,
   BackupDriveDisconnectSchema,
+  NotebookUpdateMetaSchema,
+  NotebookArchiveSchema,
+  NotebookTrashSchema,
+  NotebookDeletePermanentSchema,
+  FolderCreateSchema,
+  FolderDeleteSchema,
+  PdfImportPagesSchema,
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
 

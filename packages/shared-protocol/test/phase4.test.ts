@@ -97,7 +97,7 @@ describe('Phase 4 — Schema v4 Migration, Page Frames, Focus Mask & Protocol', 
       strokes: [stroke],
     });
     expect(v1Migrated.schemaVersion).toBe(DOCUMENT_SCHEMA_VERSION);
-    expect(v1Migrated.schemaVersion).toBe(4);
+    expect(v1Migrated.schemaVersion).toBe(DOCUMENT_SCHEMA_VERSION);
     expect(v1Migrated.strokes).toHaveLength(1);
     expect(v1Migrated.strokes[0].id).toBe(strokeId);
     expect(v1Migrated.frames).toEqual([]);
@@ -124,7 +124,7 @@ describe('Phase 4 — Schema v4 Migration, Page Frames, Focus Mask & Protocol', 
         },
       ],
     });
-    expect(v2Migrated.schemaVersion).toBe(4);
+    expect(v2Migrated.schemaVersion).toBe(DOCUMENT_SCHEMA_VERSION);
     expect(v2Migrated.texts).toHaveLength(1);
     expect(v2Migrated.texts[0].text).toBe('Chapter 1');
     expect(v2Migrated.frames).toEqual([]);
@@ -135,7 +135,7 @@ describe('Phase 4 — Schema v4 Migration, Page Frames, Focus Mask & Protocol', 
       strokes: [stroke],
       shapes: [shape],
     });
-    expect(v3Migrated.schemaVersion).toBe(4);
+    expect(v3Migrated.schemaVersion).toBe(DOCUMENT_SCHEMA_VERSION);
     expect(v3Migrated.shapes).toHaveLength(1);
     expect(v3Migrated.shapes[0].id).toBe(shapeId);
     expect(v3Migrated.strokes).toHaveLength(1);

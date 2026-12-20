@@ -20,6 +20,7 @@ import {
   type InkPoint,
   type InkStyle,
   type LayerRecord,
+  type PdfImportedPage,
   type ShapeObject,
   type StrokeRecord,
   type TextObject,
@@ -100,6 +101,16 @@ export type HistoryEntry =
       kind: 'reorder-frames';
       beforeFrames: FrameObject[];
       afterFrames: FrameObject[];
+    }
+  | {
+      kind: 'import-pdf';
+      layer: LayerRecord;
+      beforeLayers: LayerRecord[];
+      afterLayers: LayerRecord[];
+      frames: FrameObject[];
+      beforeFrames: FrameObject[];
+      afterFrames: FrameObject[];
+      images: ImageObject[];
     }
   | {
       kind: 'delete-frame';
@@ -409,6 +420,107 @@ export class NotebookDocument {
     this.redoStack = [];
     this.revision += 1;
     return true;
+  }
+
+  /**
+   * Phase 6: Imports offline-rendered PDF pages onto a dedicated locked background layer
+   * and creates ordered Phase 4 Page Frames matching each page's exact aspect ratio.
+   */
+  importPdfPages(
+    pdfName: string,
+    notebookId: string,
+    pages: PdfImportedPage[],
+    createId: () => string = createOperationId,
+  ): { layer: LayerRecord; frames: FrameObject[]; images: ImageObject[] } {
+    const beforeLayers = this.layers.map(cloneLayer);
+    const beforeFrames = this.getFrames();
+
+    const pdfLayerId = createId();
+    const cleanName = `PDF: ${pdfName.replace(/\.pdf$/i, '').trim() || 'Document'}`.slice(0, 64);
+    const pdfLayer: LayerRecord = {
+      id: pdfLayerId,
+      name: cleanName,
+      visible: true,
+      locked: true,
+      order: 0,
+    };
+    const shifted = this.layers.map((l, idx) => ({ ...cloneLayer(l), order: idx + 1 }));
+    this.layers = [pdfLayer, ...shifted];
+    const afterLayers = this.layers.map(cloneLayer);
+
+    let cursorX = 80;
+    const cursorY = 80;
+    if (this.frames.length > 0) {
+      const maxRight = Math.max(...this.frames.map((f) => f.x + f.width));
+      cursorX = maxRight + 100;
+    }
+
+    const now = Date.now();
+    const baseOrder = this.frames.length;
+    const createdFrames: FrameObject[] = [];
+    const createdImages: ImageObject[] = [];
+
+    for (let i = 0; i < pages.length; i += 1) {
+      const pg = pages[i];
+      const frameId = createId();
+      const imageId = createId();
+      const frame: FrameObject = {
+        id: frameId,
+        kind: 'frame',
+        title: pg.title,
+        order: baseOrder + i,
+        x: cursorX,
+        y: cursorY,
+        width: pg.worldWidth,
+        height: pg.worldHeight,
+        sizePreset: 'custom',
+        background: 'plain',
+        createdAtMs: now + i,
+      };
+      const image: ImageObject = {
+        id: imageId,
+        kind: 'image',
+        assetId: pg.assetId,
+        notebookId,
+        mimeType: 'image/png',
+        x: cursorX,
+        y: cursorY,
+        width: pg.worldWidth,
+        height: pg.worldHeight,
+        rotation: 0,
+        layerId: pdfLayerId,
+        createdAtMs: now + i,
+      };
+      this.frames.push(frame);
+      this.images.push(image);
+      createdFrames.push(cloneFrame(frame));
+      createdImages.push(cloneImage(image));
+      cursorX += pg.worldWidth + 80;
+    }
+
+    this.frames = normalizeFrameOrder(this.frames);
+    if (!this.activeFrameId && createdFrames.length > 0) {
+      this.activeFrameId = createdFrames[0].id;
+    }
+    const afterFrames = this.getFrames();
+
+    this.pushUndo({
+      kind: 'import-pdf',
+      layer: cloneLayer(pdfLayer),
+      beforeLayers,
+      afterLayers,
+      frames: createdFrames,
+      beforeFrames,
+      afterFrames,
+      images: createdImages,
+    });
+    this.revision += 1;
+
+    return {
+      layer: cloneLayer(pdfLayer),
+      frames: createdFrames,
+      images: createdImages,
+    };
   }
 
   deleteFrame(frameId: string): FrameObject | null {
@@ -1287,6 +1399,16 @@ export class NotebookDocument {
         this.frames = entry.beforeFrames.map(cloneFrame);
         this.activeFrameId = entry.beforeActiveFrameId;
         break;
+      case 'import-pdf': {
+        this.layers = entry.beforeLayers.map(cloneLayer);
+        this.frames = entry.beforeFrames.map(cloneFrame);
+        const rmIds = new Set(entry.images.map((im) => im.id));
+        this.images = this.images.filter((im) => !rmIds.has(im.id));
+        if (this.activeFrameId && !this.frames.some((f) => f.id === this.activeFrameId)) {
+          this.activeFrameId = this.frames[0]?.id ?? null;
+        }
+        break;
+      }
       case 'duplicate-frame': {
         this.frames = entry.beforeFrames.map(cloneFrame);
         const sIds = new Set(entry.strokes.map((st) => st.id));
@@ -1408,6 +1530,12 @@ export class NotebookDocument {
         this.frames = entry.afterFrames.map(cloneFrame);
         this.activeFrameId = entry.afterActiveFrameId;
         break;
+      case 'import-pdf': {
+        this.layers = entry.afterLayers.map(cloneLayer);
+        this.frames = entry.afterFrames.map(cloneFrame);
+        for (const img of entry.images) this.images.push(cloneImage(img));
+        break;
+      }
       case 'duplicate-frame':
         this.frames = entry.afterFrames.map(cloneFrame);
         this.strokes.push(...entry.strokes.map(cloneStroke));

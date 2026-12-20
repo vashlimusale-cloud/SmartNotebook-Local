@@ -9,29 +9,37 @@ import {
   useState,
 } from 'react';
 import {
+  Arc,
   Ellipse,
   Group,
   Image as KonvaImage,
+  Label,
   Layer,
   Line,
   Rect,
   Stage,
+  Tag,
   Text,
   Transformer,
 } from 'react-konva';
 import type Konva from 'konva';
 import {
+  buildSquareBounds,
   buildStrokeOutline,
+  buildTriangleVertices,
   createOperationId,
   drawActiveStroke2D,
   drawRemoteCursor2D,
   extractCoalescedSamples,
+  formatShapeMeasurement,
+  getArrowHeadPoints,
   getImageBBox,
   getShapeBBox,
   getStrokeBBox,
   getTextBBox,
   getToolDefaultOpacity,
   getVisibleWorldRect,
+  hitTestShape,
   hitTestStroke,
   isDuplicateSample,
   screenToWorld,
@@ -55,6 +63,7 @@ import {
   type Point2D,
   type RemoteCursor,
   type ShapeObject,
+  type SnapGuide,
   type SnappingSettings,
   type StrokeRecord,
   type TextObject,
@@ -90,9 +99,32 @@ const StrokeShape = memo(function StrokeShape({ stroke }: { stroke: StrokeRecord
 });
 
 const GeometricShapeItem = memo(function GeometricShapeItem({ shape }: { shape: ShapeObject }) {
+  const measurement = shape.showMeasurements ? formatShapeMeasurement(shape) : null;
+  const renderLabel = () =>
+    measurement ? (
+      <Label x={measurement.anchorX} y={measurement.anchorY} listening={false}>
+        <Tag
+          fill="rgba(15, 23, 42, 0.84)"
+          cornerRadius={6}
+          pointerDirection="down"
+          pointerWidth={6}
+          pointerHeight={4}
+        />
+        <Text
+          text={measurement.label}
+          fontSize={11}
+          fontStyle="600"
+          fill="#f8fafc"
+          padding={5}
+          listening={false}
+        />
+      </Label>
+    ) : null;
+
+  let body: React.ReactNode;
   if (shape.shapeType === 'line' && shape.vertices && shape.vertices.length >= 2) {
     const flat = shape.vertices.flatMap((v) => [v.x, v.y]);
-    return (
+    body = (
       <Line
         points={flat}
         stroke={shape.color}
@@ -103,10 +135,38 @@ const GeometricShapeItem = memo(function GeometricShapeItem({ shape }: { shape: 
         listening={false}
       />
     );
-  }
-  if (shape.shapeType === 'polygon' && shape.vertices && shape.vertices.length >= 3) {
+  } else if (shape.shapeType === 'arrow' && shape.vertices && shape.vertices.length >= 2) {
+    const [a, b] = shape.vertices;
+    const head = getArrowHeadPoints(a.x, a.y, b.x, b.y, shape.strokeWidth);
+    body = (
+      <Group listening={false}>
+        <Line
+          points={[a.x, a.y, b.x, b.y]}
+          stroke={shape.color}
+          strokeWidth={shape.strokeWidth}
+          opacity={shape.opacity ?? 1}
+          lineCap="round"
+          lineJoin="round"
+          listening={false}
+        />
+        <Line
+          points={[head.left.x, head.left.y, b.x, b.y, head.right.x, head.right.y]}
+          stroke={shape.color}
+          strokeWidth={shape.strokeWidth}
+          opacity={shape.opacity ?? 1}
+          lineCap="round"
+          lineJoin="round"
+          listening={false}
+        />
+      </Group>
+    );
+  } else if (
+    (shape.shapeType === 'polygon' || shape.shapeType === 'triangle') &&
+    shape.vertices &&
+    shape.vertices.length >= 3
+  ) {
     const flat = shape.vertices.flatMap((v) => [v.x, v.y]);
-    return (
+    body = (
       <Line
         points={flat}
         closed
@@ -119,11 +179,32 @@ const GeometricShapeItem = memo(function GeometricShapeItem({ shape }: { shape: 
         listening={false}
       />
     );
-  }
-  if (shape.shapeType === 'circle' || shape.shapeType === 'ellipse') {
+  } else if (shape.shapeType === 'arc') {
+    const r = Math.max(1, Math.max(shape.width, shape.height) * 0.5);
+    const startDeg = shape.startAngleDeg ?? 0;
+    const endDeg = shape.endAngleDeg ?? 90;
+    const sweep = endDeg - startDeg;
+    const angle = Math.abs(sweep);
+    const rot = sweep >= 0 ? startDeg : endDeg;
+    body = (
+      <Arc
+        x={shape.x + shape.width * 0.5}
+        y={shape.y + shape.height * 0.5}
+        innerRadius={r}
+        outerRadius={r}
+        angle={Math.min(359.9, Math.max(1, angle))}
+        rotation={rot + (shape.rotation ?? 0)}
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        opacity={shape.opacity ?? 1}
+        lineCap="round"
+        listening={false}
+      />
+    );
+  } else if (shape.shapeType === 'circle' || shape.shapeType === 'ellipse') {
     const rx = Math.max(1, shape.width * 0.5);
     const ry = Math.max(1, shape.height * 0.5);
-    return (
+    body = (
       <Ellipse
         x={shape.x + rx}
         y={shape.y + ry}
@@ -137,20 +218,28 @@ const GeometricShapeItem = memo(function GeometricShapeItem({ shape }: { shape: 
         listening={false}
       />
     );
+  } else {
+    body = (
+      <Rect
+        x={shape.x}
+        y={shape.y}
+        width={Math.max(1, shape.width)}
+        height={Math.max(1, shape.height)}
+        rotation={shape.rotation ?? 0}
+        stroke={shape.color}
+        strokeWidth={shape.strokeWidth}
+        fill={shape.fillColor ?? undefined}
+        opacity={shape.opacity ?? 1}
+        listening={false}
+      />
+    );
   }
+
   return (
-    <Rect
-      x={shape.x}
-      y={shape.y}
-      width={Math.max(1, shape.width)}
-      height={Math.max(1, shape.height)}
-      rotation={shape.rotation ?? 0}
-      stroke={shape.color}
-      strokeWidth={shape.strokeWidth}
-      fill={shape.fillColor ?? undefined}
-      opacity={shape.opacity ?? 1}
-      listening={false}
-    />
+    <Group listening={false}>
+      {body}
+      {renderLabel()}
+    </Group>
   );
 });
 
@@ -312,7 +401,8 @@ export interface SmartboardCanvasProps {
   onLocalStrokeAppend: (strokeId: string, points: InkPoint[]) => void;
   onLocalStrokeCommit: (strokeId: string, finalPoints: InkPoint[], allPoints: InkPoint[]) => void;
   onLocalShapeCreate: (shape: ShapeObject) => void;
-  onLocalErase: (strokeIds: string[]) => void;
+  onLocalErase: (strokeIds: string[], shapeIds?: string[]) => void;
+  onCanvasInteract?: () => void;
   onLocalEraseArea: (cx: number, cy: number, radius: number) => void;
   onTransformSelected: (ids: string[], tx: AffineTransform) => void;
   onRequestTextEdit: (existing: TextObject | null, worldX: number, worldY: number) => void;
@@ -320,6 +410,168 @@ export interface SmartboardCanvasProps {
 
 function isShapeTool(tool: ActiveTool): boolean {
   return tool.startsWith('shape-');
+}
+
+function buildDraftShapeObject(
+  tool: ActiveTool,
+  start: Point2D,
+  end: Point2D,
+  color: string,
+  strokeWidth: number,
+  layerId: string,
+  showMeasurements?: boolean,
+): ShapeObject | null {
+  const now = Date.now();
+  if (tool === 'shape-line' || tool === 'shape-arrow') {
+    return {
+      id: createOperationId(),
+      kind: 'shape',
+      shapeType: tool === 'shape-arrow' ? 'arrow' : 'line',
+      x: Math.min(start.x, end.x),
+      y: Math.min(start.y, end.y),
+      width: Math.abs(end.x - start.x),
+      height: Math.abs(end.y - start.y),
+      vertices: [start, end],
+      color,
+      strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements,
+      layerId,
+      createdAtMs: now,
+    };
+  }
+  if (tool === 'shape-square') {
+    const b = buildSquareBounds(start.x, start.y, end.x, end.y);
+    return {
+      id: createOperationId(),
+      kind: 'shape',
+      shapeType: 'square',
+      x: b.x,
+      y: b.y,
+      width: b.width,
+      height: b.height,
+      color,
+      strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements,
+      layerId,
+      createdAtMs: now,
+    };
+  }
+  if (tool === 'shape-rect') {
+    const w = Math.abs(end.x - start.x);
+    const h = Math.abs(end.y - start.y);
+    return {
+      id: createOperationId(),
+      kind: 'shape',
+      shapeType: 'rectangle',
+      x: Math.min(start.x, end.x),
+      y: Math.min(start.y, end.y),
+      width: w,
+      height: h,
+      color,
+      strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements,
+      layerId,
+      createdAtMs: now,
+    };
+  }
+  if (tool === 'shape-triangle') {
+    const verts = buildTriangleVertices(start.x, start.y, end.x, end.y);
+    return {
+      id: createOperationId(),
+      kind: 'shape',
+      shapeType: 'triangle',
+      x: Math.min(start.x, end.x),
+      y: Math.min(start.y, end.y),
+      width: Math.abs(end.x - start.x),
+      height: Math.abs(end.y - start.y),
+      vertices: verts,
+      color,
+      strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements,
+      layerId,
+      createdAtMs: now,
+    };
+  }
+  if (tool === 'shape-circle') {
+    const r = Math.hypot(end.x - start.x, end.y - start.y);
+    return {
+      id: createOperationId(),
+      kind: 'shape',
+      shapeType: 'circle',
+      x: start.x - r,
+      y: start.y - r,
+      width: r * 2,
+      height: r * 2,
+      color,
+      strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements,
+      layerId,
+      createdAtMs: now,
+    };
+  }
+  if (tool === 'shape-ellipse') {
+    return {
+      id: createOperationId(),
+      kind: 'shape',
+      shapeType: 'ellipse',
+      x: Math.min(start.x, end.x),
+      y: Math.min(start.y, end.y),
+      width: Math.abs(end.x - start.x),
+      height: Math.abs(end.y - start.y),
+      color,
+      strokeWidth,
+      fillColor: null,
+      opacity: 1,
+      rotation: 0,
+      showMeasurements,
+      layerId,
+      createdAtMs: now,
+    };
+  }
+  return null;
+}
+
+function drawPill2D(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  text: string,
+  zoom: number,
+  bg = 'rgba(15, 23, 42, 0.88)',
+) {
+  const scale = 1 / Math.max(0.35, zoom);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  ctx.font = '600 11px Inter, system-ui, sans-serif';
+  const metrics = ctx.measureText(text);
+  const padX = 8;
+  const w = metrics.width + padX * 2;
+  const h = 22;
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(-w * 0.5, -h * 0.5, w, h, 11);
+  ctx.fill();
+  ctx.fillStyle = '#f8fafc';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 0, 0.5);
+  ctx.restore();
 }
 
 export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProps>(
@@ -349,6 +601,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       onLocalStrokeCommit,
       onLocalShapeCreate,
       onLocalErase,
+      onCanvasInteract,
       onLocalEraseArea,
       onTransformSelected,
       onRequestTextEdit,
@@ -428,6 +681,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       end: Point2D;
     } | null>(null);
     const polygonVertsRef = useRef<Point2D[]>([]);
+    const activeSnapGuideRef = useRef<SnapGuide | null>(null);
     const overlayRafRef = useRef<number | null>(null);
 
     const activeStrokeIdRef = useRef<string | null>(null);
@@ -462,7 +716,8 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         remoteCursorsRef.current.size > 0 ||
         lassoPtsRef.current.length > 1 ||
         shapeDraftRef.current ||
-        polygonVertsRef.current.length > 0
+        polygonVertsRef.current.length > 0 ||
+        activeSnapGuideRef.current
       ) {
         ctx.save();
         ctx.translate(vp.x, vp.y);
@@ -471,7 +726,33 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           drawActiveStroke2D(ctx, { ...entry.data, points: entry.points });
         }
 
-        // Exact shape preview
+        // Snap guide highlight (Ruler / Protractor ray / Compass / Set Square)
+        if (activeSnapGuideRef.current) {
+          const g = activeSnapGuideRef.current;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(37, 99, 235, 0.72)';
+          ctx.lineWidth = 2 / Math.max(0.25, vp.zoom);
+          ctx.setLineDash([6 / Math.max(0.25, vp.zoom), 4 / Math.max(0.25, vp.zoom)]);
+          ctx.beginPath();
+          if (g.kind === 'line' && g.x2 !== undefined && g.y2 !== undefined) {
+            ctx.moveTo(g.x1, g.y1);
+            ctx.lineTo(g.x2, g.y2);
+          } else if (g.kind === 'circle' && g.radius) {
+            ctx.arc(g.x1, g.y1, g.radius, 0, Math.PI * 2);
+          }
+          ctx.stroke();
+          if (g.label) {
+            const lx = g.kind === 'line' && g.x2 !== undefined ? (g.x1 + g.x2) * 0.5 : g.x1;
+            const ly =
+              g.kind === 'line' && g.y2 !== undefined
+                ? (g.y1 + g.y2) * 0.5 - 14 / Math.max(0.35, vp.zoom)
+                : g.y1 - (g.radius ?? 0) - 16 / Math.max(0.35, vp.zoom);
+            drawPill2D(ctx, lx, ly, g.label, vp.zoom, 'rgba(37, 99, 235, 0.92)');
+          }
+          ctx.restore();
+        }
+
+        // Exact shape preview + live dimension readout
         if (shapeDraftRef.current) {
           const { tool, start, end } = shapeDraftRef.current;
           ctx.save();
@@ -484,6 +765,16 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           if (tool === 'shape-line') {
             ctx.moveTo(start.x, start.y);
             ctx.lineTo(end.x, end.y);
+          } else if (tool === 'shape-arrow') {
+            ctx.moveTo(start.x, start.y);
+            ctx.lineTo(end.x, end.y);
+            const head = getArrowHeadPoints(start.x, start.y, end.x, end.y, size);
+            ctx.moveTo(head.left.x, head.left.y);
+            ctx.lineTo(end.x, end.y);
+            ctx.lineTo(head.right.x, head.right.y);
+          } else if (tool === 'shape-square') {
+            const b = buildSquareBounds(start.x, start.y, end.x, end.y);
+            ctx.rect(b.x, b.y, b.width, b.height);
           } else if (tool === 'shape-rect') {
             ctx.rect(
               Math.min(start.x, end.x),
@@ -491,6 +782,12 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
               Math.abs(end.x - start.x),
               Math.abs(end.y - start.y),
             );
+          } else if (tool === 'shape-triangle') {
+            const verts = buildTriangleVertices(start.x, start.y, end.x, end.y);
+            ctx.moveTo(verts[0].x, verts[0].y);
+            ctx.lineTo(verts[1].x, verts[1].y);
+            ctx.lineTo(verts[2].x, verts[2].y);
+            ctx.closePath();
           } else if (tool === 'shape-circle') {
             const r = Math.hypot(end.x - start.x, end.y - start.y);
             ctx.arc(start.x, start.y, Math.max(1, r), 0, Math.PI * 2);
@@ -509,6 +806,14 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           }
           ctx.stroke();
           ctx.restore();
+
+          if (Math.hypot(end.x - start.x, end.y - start.y) >= 6) {
+            const previewShape = buildDraftShapeObject(tool, start, end, color, size, activeLayerId);
+            if (previewShape) {
+              const m = formatShapeMeasurement(previewShape);
+              drawPill2D(ctx, m.anchorX, m.anchorY, m.label, vp.zoom);
+            }
+          }
         }
 
         // Polygon in-progress vertices
@@ -642,7 +947,11 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
 
     const applyDrawingSnaps = (wx: number, wy: number): { x: number; y: number } => {
       const inst = snapPointToInstruments(wx, wy, instrumentsRef.current, 18 / viewportRef.current.zoom);
-      if (inst.snappedTo) return { x: inst.x, y: inst.y };
+      if (inst.snappedTo) {
+        activeSnapGuideRef.current = inst.guide ?? null;
+        return { x: inst.x, y: inst.y };
+      }
+      activeSnapGuideRef.current = null;
       return snapPointToGrid(wx, wy, snappingRef.current);
     };
 
@@ -657,18 +966,29 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
           onLocalEraseArea(world.x, world.y, radius);
           return;
         }
-        const hits: string[] = [];
+        const strokeHits: string[] = [];
         for (const s of strokes) {
           if (erasedThisDragRef.current.has(s.id)) continue;
           if (!editableLayerIds.has(s.layerId ?? layers[0]?.id ?? 'layer-notes')) continue;
           if (hitTestStroke(s, world.x, world.y, radius)) {
             erasedThisDragRef.current.add(s.id);
-            hits.push(s.id);
+            strokeHits.push(s.id);
           }
         }
-        if (hits.length > 0) onLocalErase(hits);
+        const shapeHits: string[] = [];
+        for (const sh of shapes) {
+          if (erasedThisDragRef.current.has(sh.id)) continue;
+          if (!editableLayerIds.has(sh.layerId ?? layers[0]?.id ?? 'layer-notes')) continue;
+          if (hitTestShape(sh, world.x, world.y, radius)) {
+            erasedThisDragRef.current.add(sh.id);
+            shapeHits.push(sh.id);
+          }
+        }
+        if (strokeHits.length > 0 || shapeHits.length > 0) {
+          onLocalErase(strokeHits, shapeHits);
+        }
       },
-      [activeTool, size, strokes, editableLayerIds, layers, onLocalErase, onLocalEraseArea],
+      [activeTool, size, strokes, shapes, editableLayerIds, layers, onLocalErase, onLocalEraseArea],
     );
 
     const finalizePolygon = useCallback(() => {
@@ -697,12 +1017,14 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         fillColor: null,
         opacity: 1,
         rotation: 0,
+        showMeasurements: snappingRef.current.pinMeasurements,
         layerId: activeLayerId,
         createdAtMs: Date.now(),
       });
     }, [activeLayerId, color, size, onLocalShapeCreate, drawOverlayNow]);
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      onCanvasInteract?.();
       if (activeTool === 'lasso' && selectionBBox) {
         const rect = containerRef.current?.getBoundingClientRect();
         if (rect) {
@@ -829,7 +1151,8 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
       if (shapeDraftRef.current) {
         const w = screenToWorld(sx, sy, viewportRef.current);
         const snappedEnd =
-          shapeDraftRef.current.tool === 'shape-line'
+          shapeDraftRef.current.tool === 'shape-line' ||
+          shapeDraftRef.current.tool === 'shape-arrow'
             ? snapLineEndpoint(
                 shapeDraftRef.current.start.x,
                 shapeDraftRef.current.start.y,
@@ -888,6 +1211,7 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
         panStateRef.current = null;
         return;
       }
+      activeSnapGuideRef.current = null;
       if (shapeDraftRef.current) {
         const draft = shapeDraftRef.current;
         shapeDraftRef.current = null;
@@ -895,80 +1219,16 @@ export const SmartboardCanvas = forwardRef<ActiveInkHandle, SmartboardCanvasProp
 
         const { start, end, tool } = draft;
         if (Math.hypot(end.x - start.x, end.y - start.y) < 4) return;
-        const now = Date.now();
-        if (tool === 'shape-line') {
-          onLocalShapeCreate({
-            id: createOperationId(),
-            kind: 'shape',
-            shapeType: 'line',
-            x: Math.min(start.x, end.x),
-            y: Math.min(start.y, end.y),
-            width: Math.abs(end.x - start.x),
-            height: Math.abs(end.y - start.y),
-            vertices: [start, end],
-            color,
-            strokeWidth: size,
-            fillColor: null,
-            opacity: 1,
-            rotation: 0,
-            layerId: activeLayerId,
-            createdAtMs: now,
-          });
-        } else if (tool === 'shape-rect') {
-          const w = Math.abs(end.x - start.x);
-          const h = Math.abs(end.y - start.y);
-          onLocalShapeCreate({
-            id: createOperationId(),
-            kind: 'shape',
-            shapeType: Math.abs(w - h) < 8 ? 'square' : 'rectangle',
-            x: Math.min(start.x, end.x),
-            y: Math.min(start.y, end.y),
-            width: w,
-            height: h,
-            color,
-            strokeWidth: size,
-            fillColor: null,
-            opacity: 1,
-            rotation: 0,
-            layerId: activeLayerId,
-            createdAtMs: now,
-          });
-        } else if (tool === 'shape-circle') {
-          const r = Math.hypot(end.x - start.x, end.y - start.y);
-          onLocalShapeCreate({
-            id: createOperationId(),
-            kind: 'shape',
-            shapeType: 'circle',
-            x: start.x - r,
-            y: start.y - r,
-            width: r * 2,
-            height: r * 2,
-            color,
-            strokeWidth: size,
-            fillColor: null,
-            opacity: 1,
-            rotation: 0,
-            layerId: activeLayerId,
-            createdAtMs: now,
-          });
-        } else if (tool === 'shape-ellipse') {
-          onLocalShapeCreate({
-            id: createOperationId(),
-            kind: 'shape',
-            shapeType: 'ellipse',
-            x: Math.min(start.x, end.x),
-            y: Math.min(start.y, end.y),
-            width: Math.abs(end.x - start.x),
-            height: Math.abs(end.y - start.y),
-            color,
-            strokeWidth: size,
-            fillColor: null,
-            opacity: 1,
-            rotation: 0,
-            layerId: activeLayerId,
-            createdAtMs: now,
-          });
-        }
+        const created = buildDraftShapeObject(
+          tool,
+          start,
+          end,
+          color,
+          size,
+          activeLayerId,
+          snappingRef.current.pinMeasurements,
+        );
+        if (created) onLocalShapeCreate(created);
         return;
       }
       if (isLassoingRef.current) {

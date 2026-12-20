@@ -653,3 +653,348 @@ body,
   background: var(--bar);
   display: block;
 }
+
+/* =========================================================================
+   Phase 3.5: Instruments Overlay Parity + Minimal Mobile Dock & Popovers
+   ========================================================================= */
+.instruments-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 6;
+}
+.inst-handle {
+  pointer-events: auto;
+  touch-action: none;
+  cursor: grab;
+}
+.inst-handle:active {
+  cursor: grabbing;
+}
+.inst-knob {
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+}
+
+.reconnect-mini {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+.pad-host-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  margin-top: 8px;
+}
+.pad-host-field span {
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+}
+.pad-host-field input {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+/* Minimal 6-Icon Mobile Dock (Zero Overflow in Portrait & Landscape) */
+.sn-dock-shell {
+  position: relative;
+  width: 100%;
+  flex-shrink: 0;
+  background: #ffffff;
+  border-top: 1px solid var(--border);
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  z-index: 35;
+}
+
+.sn-dock-bar {
+  width: 100%;
+  max-width: 540px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+
+.sn-dock-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 46px;
+  padding: 4px 2px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: #334155;
+}
+
+.sn-dock-btn.active {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.sn-dock-btn.open:not(.active) {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #2563eb;
+}
+
+.sn-dock-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sn-color-dot {
+  position: absolute;
+  right: -4px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid #ffffff;
+}
+
+.sn-dock-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.sn-dock-divider {
+  width: 1px;
+  height: 28px;
+  background: var(--border);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.sn-dock-history {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.sn-dock-icon-only {
+  width: 34px;
+  height: 42px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #f8fafc;
+  color: #0f172a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sn-dock-icon-only:disabled {
+  opacity: 0.32;
+}
+
+/* Floating Popover Tray Directly Above Mobile Dock */
+.sn-dock-popover {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 8px);
+  margin: 0 auto;
+  max-width: 440px;
+  max-height: 62dvh;
+  overflow-y: auto;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 16px;
+  padding: 11px;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.24);
+  z-index: 40;
+}
+
+.sn-pop-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.sn-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sn-pop-chip {
+  flex: 1 1 90px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #f8fafc;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sn-pop-chip.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.sn-pop-colors {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.sn-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.24);
+  padding: 0;
+}
+
+.sn-swatch.active {
+  box-shadow: 0 0 0 2.5px var(--accent);
+  transform: scale(1.12);
+}
+
+.sn-pop-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sn-pop-slider-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.sn-pop-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  min-width: 66px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sn-pop-mini {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #334155;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sn-pop-mini.active {
+  border-color: var(--accent);
+  background: #eff6ff;
+  color: var(--accent);
+}
+
+.sn-pop-shape-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.sn-pop-shape-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 8px 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #f8fafc;
+  color: #1e293b;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.sn-pop-shape-btn.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.sn-pop-geo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.sn-pop-toggles {
+  padding-top: 6px;
+  border-top: 1px solid #f1f5f9;
+}
+
+.sn-pop-toggle {
+  flex: 1 1 130px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sn-pop-toggle.active {
+  border-color: var(--accent);
+  background: #eff6ff;
+  color: var(--accent);
+}
+
+/* Landscape compact dock height on Android phones */
+@media (max-height: 480px) and (orientation: landscape) {
+  .pad-topbar {
+    padding: 4px 8px;
+  }
+  .sn-dock-shell {
+    padding: 4px 8px calc(4px + env(safe-area-inset-bottom));
+  }
+  .sn-dock-btn {
+    height: 36px;
+    flex-direction: row;
+    gap: 4px;
+  }
+  .sn-dock-icon-only {
+    height: 34px;
+  }
+}

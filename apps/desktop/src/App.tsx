@@ -2,37 +2,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronUp,
-  Circle,
-  CircleSlash,
   ClipboardPaste,
   Copy,
-  Eraser,
-  Hand,
-  Hexagon,
-  Highlighter,
-  ImagePlus,
-  Lasso,
   Maximize,
   Maximize2,
   Menu,
-  Minus,
-  MousePointer2,
-  Pen,
-  Pencil,
   QrCode,
-  Redo2,
   ShieldAlert,
   Sparkles,
-  Square,
   Trash2,
-  Type,
-  Undo2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
   chunkPoints,
   clampZoom,
+  computeCompassArcShape,
   createDefaultInstrumentsState,
   createOperationId,
   DEFAULT_LAYER_ID,
@@ -67,6 +52,7 @@ import {
   type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { DockToolbar, type DockTab } from './components/DockToolbar';
 import { InstrumentsOverlay } from './components/InstrumentsOverlay';
 import { LatencyHud } from './components/LatencyHud';
 import { LayersPanel } from './components/LayersPanel';
@@ -78,7 +64,6 @@ import { SmartboardCanvas, type ActiveInkHandle } from './components/SmartboardC
 import { DesktopHostClient, uploadImageAsset, type ConnectionState } from './lib/hostClient';
 import { LatencyMetrics, type LatencySnapshot } from './lib/metrics';
 
-const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
 
 interface TextEditorState {
   existingId: string | null;
@@ -138,6 +123,7 @@ export function App() {
   const [showNotebooks, setShowNotebooks] = useState(false);
   const [showLayers, setShowLayers] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [openDockTab, setOpenDockTab] = useState<DockTab>(null);
   const [showPairing, setShowPairing] = useState(false);
   const [showHud, setShowHud] = useState(true);
   const prevConnectedCountRef = useRef(0);
@@ -316,14 +302,18 @@ export function App() {
           }
 
           case 'object:erase':
-            docRef.current.eraseStrokes(msg.strokeIds);
+            docRef.current.eraseObjects(msg.strokeIds, msg.shapeIds ?? []);
             for (const id of msg.strokeIds) activeInkRef.current?.clearStrokeNow(id);
             syncCommittedFromDoc();
             recordRemoteLatency(msg, false);
             break;
 
           case 'object:erase-area-applied':
-            docRef.current.applyAreaEraseDelta(msg.removedStrokeIds, msg.addedStrokes);
+            docRef.current.applyAreaEraseDelta(
+              msg.removedStrokeIds,
+              msg.addedStrokes,
+              msg.removedShapeIds ?? [],
+            );
             syncCommittedFromDoc();
             recordRemoteLatency(msg, false);
             break;
@@ -672,12 +662,17 @@ export function App() {
   }, []);
 
   const handleLocalErase = useCallback(
-    (strokeIds: string[]) => {
-      docRef.current.eraseStrokes(strokeIds);
+    (strokeIds: string[], shapeIds: string[] = []) => {
+      docRef.current.eraseObjects(strokeIds, shapeIds);
       syncCommittedFromDoc();
       const env = clientRef.current?.nextOp();
       if (env) {
-        clientRef.current?.sendRaw({ type: 'object:erase', ...env, strokeIds });
+        clientRef.current?.sendRaw({
+          type: 'object:erase',
+          ...env,
+          strokeIds,
+          shapeIds: shapeIds.length > 0 ? shapeIds : undefined,
+        });
       }
     },
     [syncCommittedFromDoc],
@@ -837,6 +832,7 @@ export function App() {
         onLocalStrokeCommit={handleLocalStrokeCommit}
         onLocalShapeCreate={handleLocalShapeCreate}
         onLocalErase={handleLocalErase}
+        onCanvasInteract={() => setOpenDockTab(null)}
         onLocalEraseArea={handleLocalEraseArea}
         onTransformSelected={handleTransformSelected}
         onRequestTextEdit={handleRequestTextEdit}
@@ -846,7 +842,24 @@ export function App() {
         instruments={instruments}
         viewport={viewport}
         snapping={snapping}
+        activeColor={color}
+        activeStrokeWidth={size}
         onUpdate={handleInstrumentUpdate}
+        onCompassCommitArc={(cx, cy, radius, startAngleDeg, sweepAngleDeg) =>
+          handleLocalShapeCreate(
+            computeCompassArcShape({
+              cx,
+              cy,
+              radius,
+              startAngleDeg,
+              sweepAngleDeg,
+              color,
+              strokeWidth: size,
+              layerId: activeLayerId,
+              showMeasurements: snapping.pinMeasurements,
+            }),
+          )
+        }
         onCompassDrawCircle={(cx, cy, radius) =>
           handleLocalShapeCreate({
             id: createOperationId(),
@@ -1038,180 +1051,36 @@ export function App() {
             </div>
           )}
 
-          {/* Bottom Floating Smartboard Toolbar */}
-          <nav className="toolbar" aria-label="Drawing toolbar">
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pen')}
-              title="Pen (1)"
-            >
-              <Pen size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pencil')}
-              title="Pencil (2)"
-            >
-              <Pencil size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
-              onClick={() => setActiveTool('highlighter')}
-              title="Highlighter (3)"
-            >
-              <Highlighter size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
-              onClick={() => setActiveTool('eraser')}
-              title="Stroke Eraser (4)"
-            >
-              <Eraser size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
-              onClick={() => setActiveTool('area-eraser')}
-              title="Area Eraser (5)"
-            >
-              <CircleSlash size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'lasso' ? 'active' : ''}`}
-              onClick={() => setActiveTool('lasso')}
-              title="Lasso / Select (6)"
-            >
-              <Lasso size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'text' ? 'active' : ''}`}
-              onClick={() => setActiveTool('text')}
-              title="Text Box (7)"
-            >
-              <Type size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'shape-line' ? 'active' : ''}`}
-              onClick={() => setActiveTool('shape-line')}
-              title="Line"
-            >
-              <Minus size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'shape-rect' ? 'active' : ''}`}
-              onClick={() => setActiveTool('shape-rect')}
-              title="Rectangle / Square"
-            >
-              <Square size={16} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'shape-circle' ? 'active' : ''}`}
-              onClick={() => setActiveTool('shape-circle')}
-              title="Circle"
-            >
-              <Circle size={16} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'shape-polygon' ? 'active' : ''}`}
-              onClick={() => setActiveTool('shape-polygon')}
-              title="Polygon (click vertices, dbl-click to close)"
-            >
-              <Hexagon size={16} />
-            </button>
-            <button
-              type="button"
-              className="tool-btn"
-              onClick={() => fileInputRef.current?.click()}
-              title="Import Image (PNG/JPG/WebP) or Ctrl+V paste"
-            >
-              <ImagePlus size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'pointer' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pointer')}
-              title="Pointer / Aim (8)"
-            >
-              <MousePointer2 size={17} />
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pan')}
-              title="Pan (9 / Space)"
-            >
-              <Hand size={17} />
-            </button>
+          {/* Minimal 6-Icon Floating Dock + Smart Auto-Closing Popovers */}
+          <DockToolbar
+            activeTool={activeTool}
+            onSelectTool={setActiveTool}
+            openTab={openDockTab}
+            onChangeOpenTab={setOpenDockTab}
+            color={color}
+            onChangeColor={setColor}
+            size={size}
+            onChangeSize={setSize}
+            inkStyle={inkStyle}
+            onChangeInkStyle={setInkStyle}
+            instruments={instruments}
+            onToggleInstrument={handleToggleInstrument}
+            snapping={snapping}
+            onUpdateSnapping={(patch) => handleSnappingChange({ ...snapping, ...patch })}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onTriggerImageImport={() => fileInputRef.current?.click()}
+          />
 
-            <div className="divider" />
-
-            <div className="swatches">
-              {PALETTE.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  className={`swatch ${color === hex ? 'active' : ''}`}
-                  style={{ backgroundColor: hex }}
-                  onClick={() => setColor(hex)}
-                  aria-label={`Color ${hex}`}
-                />
-              ))}
-            </div>
-
-            <div className="divider" />
-
-            <label className="width-slider-wrap" title={`Width ${size.toFixed(1)}px`}>
-              <input
-                type="range"
-                min={1.5}
-                max={24}
-                step={0.5}
-                value={size}
-                onChange={(e) => setSize(Number(e.target.value))}
-                className="width-slider"
-              />
-              <span className="width-val">{size.toFixed(1)}</span>
-            </label>
-
-            <div className="divider" />
-
-            <button
-              type="button"
-              className="tool-btn"
-              onClick={handleUndo}
-              disabled={!canUndo}
-              title="Undo (Ctrl+Z)"
-            >
-              <Undo2 size={17} />
-            </button>
-            <button
-              type="button"
-              className="tool-btn"
-              onClick={handleRedo}
-              disabled={!canRedo}
-              title="Redo (Ctrl+Shift+Z)"
-            >
-              <Redo2 size={17} />
-            </button>
-
-            <div className="divider" />
-
+          <div className="sn-zoom-pill" aria-label="Canvas zoom">
             <button type="button" className="tool-btn" onClick={() => zoomStep(1 / 1.2)} title="Zoom out">
-              <ZoomOut size={16} />
+              <ZoomOut size={15} />
             </button>
             <span className="zoom-label">{Math.round(viewport.zoom * 100)}%</span>
             <button type="button" className="tool-btn" onClick={() => zoomStep(1.2)} title="Zoom in">
-              <ZoomIn size={16} />
+              <ZoomIn size={15} />
             </button>
             <button
               type="button"
@@ -1219,9 +1088,9 @@ export function App() {
               onClick={() => setViewport({ x: 0, y: 0, zoom: 1 })}
               title="Reset View"
             >
-              <Maximize2 size={15} />
+              <Maximize2 size={14} />
             </button>
-          </nav>
+          </div>
 
           {showHud && (
             <LatencyHud

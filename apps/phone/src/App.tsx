@@ -1,28 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronUp,
-  CircleSlash,
   Copy,
-  Eraser,
-  Hand,
-  Highlighter,
-  Lasso,
   Maximize,
   Menu,
   MousePointer2,
-  Pen,
-  Pencil,
-  Redo2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
-  Type,
-  Undo2,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import {
   chunkPoints,
+  computeCompassArcShape,
   createDefaultInstrumentsState,
   createOperationId,
   DEFAULT_LAYER_ID,
@@ -46,6 +38,7 @@ import {
   type InkStyle,
   type InstrumentId,
   type InstrumentsState,
+  type InstrumentTransform,
   type LayerRecord,
   type ShapeObject,
   type SnappingSettings,
@@ -53,59 +46,23 @@ import {
   type TextObject,
   type ViewportState,
 } from '@smartnotebook/shared-protocol';
+import { DockToolbar, type DockTab } from './components/DockToolbar';
+import { InstrumentsOverlay } from './components/InstrumentsOverlay';
 import { PhoneDrawer } from './components/PhoneDrawer';
 import { WritingPad, type PadActiveInkHandle } from './components/WritingPad';
+import {
+  clearPersistedSessionToken,
+  hydratePhoneIdentity,
+  loadSavedHost,
+  persistSessionToken,
+  saveCustomHost,
+} from './lib/deviceIdentity';
 
-const PALETTE = ['#0f172a', '#1d4ed8', '#dc2626', '#059669', '#d97706', '#7c3aed'];
-const SESSION_KEY = 'smartnotebook.phone.sessionToken';
-const DEVICE_ID_KEY = 'smartnotebook.phone.deviceId';
-const DEVICE_LABEL_KEY = 'smartnotebook.phone.deviceLabel';
 const OUTBOX_KEY = 'smartnotebook.phone.outbox.v1';
+const BASE_RECONNECT_MS = 1000;
+const MAX_RECONNECT_MS = 8000;
 
 type ConnState = 'connecting' | 'pending' | 'connected' | 'disconnected' | 'error';
-
-function detectOrLoadDeviceLabel(): string {
-  try {
-    const saved = localStorage.getItem(DEVICE_LABEL_KEY);
-    if (saved && saved.trim()) return saved.trim().slice(0, 32);
-  } catch {
-    // ignore
-  }
-  const ua = navigator.userAgent;
-  let label = 'Mobile Writing Pad';
-  if (/android/i.test(ua)) {
-    const match = ua.match(/Android\s[\d.]+;\s*([^;)]+)/i);
-    label = match?.[1] ? match[1].trim().slice(0, 32) : 'Android Phone';
-  }
-  try {
-    localStorage.setItem(DEVICE_LABEL_KEY, label);
-  } catch {
-    // ignore
-  }
-  return label;
-}
-
-/**
- * Resolves a stable deviceId from either URL (?device=...) or localStorage so toggling
- * Android Chrome to "Desktop site" never loses device identity or forces a re-pair.
- */
-function getOrCreateDeviceId(): string {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const urlDevice = params.get('device');
-    if (urlDevice && urlDevice.length >= 4) {
-      localStorage.setItem(DEVICE_ID_KEY, urlDevice);
-      return urlDevice;
-    }
-    const existing = localStorage.getItem(DEVICE_ID_KEY);
-    if (existing && existing.length >= 4) return existing;
-    const created = `phone-${createOperationId()}`;
-    localStorage.setItem(DEVICE_ID_KEY, created);
-    return created;
-  } catch {
-    return `phone-${createOperationId()}`;
-  }
-}
 
 function loadOutboxFromStorage(): Map<string, ClientMessage> {
   const map = new Map<string, ClientMessage>();
@@ -126,6 +83,17 @@ function loadOutboxFromStorage(): Map<string, ClientMessage> {
   return map;
 }
 
+function stripTokenFromUrl(deviceId?: string) {
+  try {
+    const nextParams = new URLSearchParams();
+    if (deviceId) nextParams.set('device', deviceId);
+    const qs = nextParams.toString();
+    window.history.replaceState({}, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname);
+  } catch {
+    // ignore history errors
+  }
+}
+
 export function App() {
   const docRef = useRef(new NotebookDocument());
   const activeInkRef = useRef<PadActiveInkHandle>(null);
@@ -138,17 +106,21 @@ export function App() {
   const outboxRef = useRef<Map<string, ClientMessage>>(loadOutboxFromStorage());
   const pairingTokenRef = useRef<string | undefined>(undefined);
   const sessionTokenRef = useRef<string | undefined>(undefined);
-  const deviceIdRef = useRef<string>(getOrCreateDeviceId());
-  const deviceLabelRef = useRef<string>(detectOrLoadDeviceLabel());
+  const deviceIdRef = useRef<string>('');
+  const deviceLabelRef = useRef<string>('Phone Pad');
   const viewportEmitTimerRef = useRef<number | null>(null);
   const pendingRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(
     null,
   );
   const ackBadgeTimerRef = useRef<number | null>(null);
   const outboxPersistTimerRef = useRef<number | null>(null);
+  const manualReconnectRef = useRef<(() => void) | null>(null);
+  const backoffMsRef = useRef(BASE_RECONNECT_MS);
 
   const [connState, setConnState] = useState<ConnState>('connecting');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [customHost, setCustomHost] = useState<string>(() => loadSavedHost() ?? '');
+  const [hostDraft, setHostDraft] = useState<string>(() => loadSavedHost() ?? window.location.host);
   const [pendingAcks, setPendingAcks] = useState(outboxRef.current.size);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [strokes, setStrokes] = useState<StrokeRecord[]>([]);
@@ -175,6 +147,7 @@ export function App() {
   const [canRedo, setCanRedo] = useState(false);
   const [viewport, setViewport] = useState<ViewportState>({ x: 0, y: 0, zoom: 1 });
   const [activeTool, setActiveTool] = useState<ActiveTool>('pen');
+  const [openDockTab, setOpenDockTab] = useState<DockTab>(null);
   const [inkStyle, setInkStyle] = useState<InkStyle>('crisp');
   const [color, setColor] = useState<string>('#0f172a');
   const [size, setSize] = useState<number>(4.5);
@@ -270,27 +243,37 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const urlToken = params.get('token');
-    if (urlToken) pairingTokenRef.current = urlToken;
-    try {
-      sessionTokenRef.current = localStorage.getItem(SESSION_KEY) ?? undefined;
-    } catch {
-      sessionTokenRef.current = undefined;
-    }
-
     let closedByUnmount = false;
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
 
+    const resolveWsUrl = () => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const activeHost = customHost.trim() || window.location.host;
+      return `${protocol}//${activeHost}/ws`;
+    };
+
     const connect = () => {
       if (closedByUnmount) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+
       setConnState('connecting');
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      const ws = new WebSocket(resolveWsUrl());
       wsRef.current = ws;
 
       ws.addEventListener('open', () => {
+        // Always transmit BOTH sessionToken and deviceId alongside any pairingToken so
+        // the server prioritizes trusted-device reconnect even if a stale ?token= is in the URL.
         ws.send(
           JSON.stringify({
             type: 'session:hello',
@@ -299,7 +282,7 @@ export function App() {
             deviceId: deviceIdRef.current,
             deviceLabel: deviceLabelRef.current,
             pairingToken: pairingTokenRef.current,
-            sessionToken: pairingTokenRef.current ? undefined : sessionTokenRef.current,
+            sessionToken: sessionTokenRef.current,
             clientTimeMs: Date.now(),
           } satisfies ClientMessage),
         );
@@ -322,18 +305,13 @@ export function App() {
             break;
 
           case 'session:welcome': {
+            backoffMsRef.current = BASE_RECONNECT_MS;
             sessionTokenRef.current = msg.sessionToken;
             pairingTokenRef.current = undefined;
-            try {
-              localStorage.setItem(SESSION_KEY, msg.sessionToken);
-            } catch {
-              // ignore
-            }
-            // Persist ?device=<deviceId> in URL (strip one-time ?token=) so toggling Chrome "Desktop site"
-            // reloads cleanly and auto-reconnects without requiring another QR scan!
-            const nextParams = new URLSearchParams();
-            nextParams.set('device', deviceIdRef.current);
-            window.history.replaceState({}, '', `${window.location.pathname}?${nextParams.toString()}`);
+            void persistSessionToken(msg.sessionToken);
+            // Strip one-time ?token= and keep durable ?device=<deviceId> so Desktop-site toggle
+            // reloads cleanly and auto-reconnects with zero QR prompt.
+            stripTokenFromUrl(deviceIdRef.current);
 
             let maxOutboxSeq = -1;
             const orderedOutbox = Array.from(outboxRef.current.values()).sort((a, b) => {
@@ -438,13 +416,17 @@ export function App() {
           }
 
           case 'object:erase':
-            docRef.current.eraseStrokes(msg.strokeIds);
-            for (const id of msg.strokeIds) activeInkRef.current?.clearStrokeNow(id);
+            docRef.current.eraseObjects(msg.strokeIds ?? [], msg.shapeIds ?? []);
+            for (const id of msg.strokeIds ?? []) activeInkRef.current?.clearStrokeNow(id);
             syncCommittedFromDoc();
             break;
 
           case 'object:erase-area-applied':
-            docRef.current.applyAreaEraseDelta(msg.removedStrokeIds, msg.addedStrokes);
+            docRef.current.applyAreaEraseDelta(
+              msg.removedStrokeIds,
+              msg.addedStrokes,
+              msg.removedShapeIds ?? [],
+            );
             syncCommittedFromDoc();
             break;
 
@@ -480,6 +462,12 @@ export function App() {
               msg.code === 'PAIRING_REJECTED' ||
               msg.code === 'UNAUTHORIZED'
             ) {
+              pairingTokenRef.current = undefined;
+              stripTokenFromUrl(deviceIdRef.current);
+              if (msg.code === 'UNAUTHORIZED' || msg.code === 'PAIRING_REJECTED') {
+                sessionTokenRef.current = undefined;
+                void clearPersistedSessionToken();
+              }
               setStatusMsg(msg.message);
               setConnState('error');
             }
@@ -498,15 +486,44 @@ export function App() {
           return;
         }
         setConnState('disconnected');
-        reconnectTimer = window.setTimeout(connect, 1500);
+        const delay = backoffMsRef.current;
+        backoffMsRef.current = Math.min(MAX_RECONNECT_MS, delay * 2);
+        reconnectTimer = window.setTimeout(connect, delay);
       });
 
-      ws.addEventListener('error', () => ws.close());
+      ws.addEventListener('error', () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      });
     };
 
-    connect();
+    manualReconnectRef.current = () => {
+      backoffMsRef.current = BASE_RECONNECT_MS;
+      connect();
+    };
+
+    void (async () => {
+      const identity = await hydratePhoneIdentity();
+      if (closedByUnmount) return;
+
+      const params = new URLSearchParams(window.location.search);
+      const urlDevice = params.get('device');
+      const urlToken = params.get('token');
+
+      deviceIdRef.current = urlDevice && urlDevice.length >= 4 ? urlDevice : identity.deviceId;
+      deviceLabelRef.current = identity.deviceLabel;
+      sessionTokenRef.current = identity.sessionToken ?? undefined;
+      pairingTokenRef.current = urlToken ?? undefined;
+
+      connect();
+    })();
+
     return () => {
       closedByUnmount = true;
+      manualReconnectRef.current = null;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (viewportEmitTimerRef.current !== null) window.clearTimeout(viewportEmitTimerRef.current);
@@ -514,7 +531,7 @@ export function App() {
       if (outboxPersistTimerRef.current !== null) window.clearTimeout(outboxPersistTimerRef.current);
       wsRef.current?.close();
     };
-  }, [syncCommittedFromDoc, scheduleAckBadgeUpdate, persistOutboxSoon]);
+  }, [customHost, syncCommittedFromDoc, scheduleAckBadgeUpdate, persistOutboxSoon]);
 
   // Throttle viewport:update more aggressively when Chrome "Desktop site" enlarges the viewport
   const handleVisibleRectChange = useCallback(
@@ -564,7 +581,10 @@ export function App() {
           img.src = dataUrl;
         });
 
-        const res = await fetch('/api/assets/upload', {
+        const baseUrl = customHost.trim()
+          ? `${window.location.protocol}//${customHost.trim()}`
+          : '';
+        const res = await fetch(`${baseUrl}/api/assets/upload`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -610,7 +630,7 @@ export function App() {
         window.setTimeout(() => setUploadNotice(null), 2600);
       }
     },
-    [activeLayerId, viewport, queueAndSend, makeEnvelope],
+    [activeLayerId, customHost, viewport, queueAndSend, makeEnvelope],
   );
 
   const handleStrokeStart = useCallback(
@@ -716,6 +736,14 @@ export function App() {
     queueAndSend({ type: 'shape:convert-stroke', ...makeEnvelope(), strokeId, shape });
   };
 
+  const handleInstrumentUpdate = useCallback((id: InstrumentId, next: InstrumentTransform) => {
+    setInstruments((prev) => ({ ...prev, [id]: next }));
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'instrument:update', instrumentId: id, state: next }));
+    }
+  }, []);
+
   const handleToggleInstrument = (instrumentId: InstrumentId) => {
     setInstruments((prev) => {
       const next = { ...prev[instrumentId], visible: !prev[instrumentId].visible };
@@ -727,6 +755,44 @@ export function App() {
     });
   };
 
+  const handleCompassCommitArc = useCallback(
+    (cx: number, cy: number, radius: number, startAngleDeg: number, sweepAngleDeg: number) => {
+      const shape = computeCompassArcShape({
+        createId: createOperationId,
+        cx,
+        cy,
+        radius,
+        startAngleDeg,
+        sweepAngleDeg,
+        color,
+        strokeWidth: size,
+        layerId: activeLayerId,
+        showMeasurements: snapping.pinMeasurements,
+      });
+      handleShapeCreate(shape);
+    },
+    [activeLayerId, color, handleShapeCreate, size, snapping.pinMeasurements],
+  );
+
+  const handleCompassDrawCircle = useCallback(
+    (cx: number, cy: number, radius: number) => {
+      const shape = computeCompassArcShape({
+        createId: createOperationId,
+        cx,
+        cy,
+        radius,
+        startAngleDeg: 0,
+        sweepAngleDeg: 360,
+        color,
+        strokeWidth: size,
+        layerId: activeLayerId,
+        showMeasurements: snapping.pinMeasurements,
+      });
+      handleShapeCreate(shape);
+    },
+    [activeLayerId, color, handleShapeCreate, size, snapping.pinMeasurements],
+  );
+
   const handleSnappingChange = (next: SnappingSettings) => {
     setSnapping(next);
     const ws = wsRef.current;
@@ -736,10 +802,16 @@ export function App() {
   };
 
   const handleErase = useCallback(
-    (strokeIds: string[]) => {
-      docRef.current.eraseStrokes(strokeIds);
+    (strokeIds: string[], shapeIds: string[] = []) => {
+      if (strokeIds.length === 0 && shapeIds.length === 0) return;
+      docRef.current.eraseObjects(strokeIds, shapeIds);
       syncCommittedFromDoc();
-      queueAndSend({ type: 'object:erase', ...makeEnvelope(), strokeIds });
+      queueAndSend({
+        type: 'object:erase',
+        ...makeEnvelope(),
+        strokeIds,
+        ...(shapeIds.length > 0 ? { shapeIds } : {}),
+      });
     },
     [syncCommittedFromDoc, queueAndSend, makeEnvelope],
   );
@@ -800,6 +872,7 @@ export function App() {
   const toggleFullscreen = async () => {
     const next = !fullscreenChromeHidden;
     setFullscreenChromeHidden(next);
+    setOpenDockTab(null);
     try {
       if (next && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen();
@@ -809,6 +882,18 @@ export function App() {
     } catch {
       // ignore
     }
+  };
+
+  const handleManualReconnect = () => {
+    const trimmed = hostDraft.trim();
+    if (trimmed && trimmed !== window.location.host) {
+      saveCustomHost(trimmed);
+      setCustomHost(trimmed);
+    } else if (customHost) {
+      saveCustomHost(null);
+      setCustomHost('');
+    }
+    manualReconnectRef.current?.();
   };
 
   return (
@@ -854,6 +939,17 @@ export function App() {
                     ? 'Pairing…'
                     : 'Offline'}
             </span>
+            {(connState === 'disconnected' || connState === 'error') && (
+              <button
+                type="button"
+                className="mini-btn reconnect-mini"
+                onClick={handleManualReconnect}
+                title="Reconnect to laptop"
+              >
+                <RefreshCw size={12} />
+                <span>Reconnect</span>
+              </button>
+            )}
             {pendingAcks > 0 && <span className="pad-queue">{pendingAcks} q</span>}
             {uploadNotice && <span className="pad-upload-chip">{uploadNotice}</span>}
           </div>
@@ -862,7 +958,10 @@ export function App() {
             <button
               type="button"
               className={`mini-btn ${activeTool === 'pointer' ? 'active' : ''}`}
-              onClick={() => setActiveTool((t) => (t === 'pointer' ? 'pen' : 'pointer'))}
+              onClick={() => {
+                setOpenDockTab(null);
+                setActiveTool((t) => (t === 'pointer' ? 'pen' : 'pointer'));
+              }}
               title="Toggle Pointer / Aim Cursor"
             >
               <MousePointer2 size={14} />
@@ -916,6 +1015,19 @@ export function App() {
           onRequestTextAt={(x, y) => setTextModal({ x, y, text: '' })}
           onCursorMove={handleCursorMove}
           onCursorHide={handleCursorHide}
+          onCanvasInteract={() => setOpenDockTab(null)}
+          overlayChildren={
+            <InstrumentsOverlay
+              instruments={instruments}
+              viewport={viewport}
+              snapping={snapping}
+              activeColor={color}
+              activeStrokeWidth={size}
+              onUpdate={handleInstrumentUpdate}
+              onCompassCommitArc={handleCompassCommitArc}
+              onCompassDrawCircle={handleCompassDrawCircle}
+            />
+          }
         />
 
         {connState === 'pending' && statusMsg && (
@@ -928,11 +1040,22 @@ export function App() {
 
         {connState === 'error' && statusMsg && (
           <div className="pad-overlay-error">
-            <strong>Pairing Required</strong>
+            <strong>Connection / Pairing</strong>
             <p>{statusMsg}</p>
-            <button type="button" className="retry-btn" onClick={() => window.location.reload()}>
-              Retry
-            </button>
+            <label className="pad-host-field">
+              <span>Laptop host (if IP changed):</span>
+              <input
+                type="text"
+                value={hostDraft}
+                onChange={(e) => setHostDraft(e.target.value)}
+                placeholder="192.168.x.x:47821"
+              />
+            </label>
+            <div className="pad-modal-actions" style={{ justifyContent: 'center', marginTop: 10 }}>
+              <button type="button" className="retry-btn" onClick={handleManualReconnect}>
+                Reconnect
+              </button>
+            </div>
           </div>
         )}
 
@@ -961,7 +1084,7 @@ export function App() {
         {shapeSuggestion && !fullscreenChromeHidden && (
           <div className="pad-suggest-pill">
             <Sparkles size={13} />
-            <span>{shapeSuggestion.shape.shapeType}?</span>
+            <span>Convert to {shapeSuggestion.shape.shapeType}?</span>
             <button type="button" className="pad-sug-ok" onClick={handleAcceptShapeSuggestion}>
               Convert
             </button>
@@ -1032,127 +1155,28 @@ export function App() {
           <ChevronUp size={14} /> <span className="pad-handle-bar" />
         </button>
       ) : (
-        <footer className="pad-toolbar" aria-label="Writing pad toolbar">
-          <div className="pad-tool-row">
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'pen' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pen')}
-              title="Pen"
-            >
-              <Pen size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'pencil' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pencil')}
-              title="Pencil"
-            >
-              <Pencil size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'highlighter' ? 'active' : ''}`}
-              onClick={() => setActiveTool('highlighter')}
-              title="Highlighter"
-            >
-              <Highlighter size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'eraser' ? 'active' : ''}`}
-              onClick={() => setActiveTool('eraser')}
-              title="Stroke Eraser"
-            >
-              <Eraser size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'area-eraser' ? 'active' : ''}`}
-              onClick={() => setActiveTool('area-eraser')}
-              title="Area Eraser"
-            >
-              <CircleSlash size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'lasso' ? 'active' : ''}`}
-              onClick={() => setActiveTool('lasso')}
-              title="Lasso / Select"
-            >
-              <Lasso size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'text' ? 'active' : ''}`}
-              onClick={() => setActiveTool('text')}
-              title="Text"
-            >
-              <Type size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'pointer' ? 'active pointer-active' : ''}`}
-              onClick={() => setActiveTool('pointer')}
-              title="Pointer"
-            >
-              <MousePointer2 size={16} />
-            </button>
-            <button
-              type="button"
-              className={`pad-tool-btn ${activeTool === 'pan' ? 'active' : ''}`}
-              onClick={() => setActiveTool('pan')}
-              title="Pan"
-            >
-              <Hand size={16} />
-            </button>
-          </div>
-
-          <div className="pad-tool-row secondary">
-            <div className="pad-swatches">
-              {PALETTE.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  className={`pad-swatch ${color === hex ? 'active' : ''}`}
-                  style={{ backgroundColor: hex }}
-                  onClick={() => setColor(hex)}
-                  aria-label={`Color ${hex}`}
-                />
-              ))}
-            </div>
-
-            <label className="pad-slider-wrap">
-              <input
-                type="range"
-                min={1.5}
-                max={24}
-                step={0.5}
-                value={size}
-                onChange={(e) => setSize(Number(e.target.value))}
-                className="pad-slider"
-              />
-              <span className="pad-size-val">{size.toFixed(1)}</span>
-            </label>
-
-            <button
-              type="button"
-              className="pad-hist-btn"
-              onClick={() => queueAndSend({ type: 'history:undo', ...makeEnvelope() })}
-              disabled={!canUndo}
-            >
-              <Undo2 size={16} />
-            </button>
-            <button
-              type="button"
-              className="pad-hist-btn"
-              onClick={() => queueAndSend({ type: 'history:redo', ...makeEnvelope() })}
-              disabled={!canRedo}
-            >
-              <Redo2 size={16} />
-            </button>
-          </div>
-        </footer>
+        <DockToolbar
+          compact
+          activeTool={activeTool}
+          onSelectTool={setActiveTool}
+          openTab={openDockTab}
+          onChangeOpenTab={setOpenDockTab}
+          color={color}
+          onChangeColor={setColor}
+          size={size}
+          onChangeSize={setSize}
+          inkStyle={inkStyle}
+          onChangeInkStyle={setInkStyle}
+          instruments={instruments}
+          onToggleInstrument={handleToggleInstrument}
+          snapping={snapping}
+          onUpdateSnapping={(patch) => handleSnappingChange({ ...snapping, ...patch })}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={() => queueAndSend({ type: 'history:undo', ...makeEnvelope() })}
+          onRedo={() => queueAndSend({ type: 'history:redo', ...makeEnvelope() })}
+          onTriggerImageImport={() => fileInputRef.current?.click()}
+        />
       )}
     </div>
   );

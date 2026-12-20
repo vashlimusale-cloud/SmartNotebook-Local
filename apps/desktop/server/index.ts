@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  createDefaultInstrumentsState,
+  DEFAULT_SNAPPING_SETTINGS,
   NotebookDocument,
   OperationDeduplicator,
   parseClientMessage,
@@ -11,8 +13,10 @@ import {
   unpackPoints,
   type ClientMessage,
   type ClientRole,
+  type InstrumentsState,
   type PairingInfo,
   type ServerMessage,
+  type SnappingSettings,
 } from '@smartnotebook/shared-protocol';
 import { detectLanCandidates, isLoopbackAddress } from './network.js';
 import { PairingManager, type PendingApproval } from './pairing.js';
@@ -82,6 +86,8 @@ const pendingSockets = new Map<string, PendingSocketEntry>();
 
 let selectedIp = detectLanCandidates(ENV_HOST_IP)[0].address;
 let lastPrintedToken = '';
+const instrumentsState: InstrumentsState = createDefaultInstrumentsState();
+let snappingSettings: SnappingSettings = { ...DEFAULT_SNAPPING_SETTINGS };
 
 function initActiveNotebook(): void {
   const activeId = storage.getActiveNotebookId();
@@ -229,6 +235,8 @@ function finalizeClientSession(params: {
     snapshot: doc.getSnapshot(),
     pairing: params.role === 'desktop' ? buildPairingInfo() : undefined,
     notebook: params.role === 'desktop' ? storage.getStatusInfo() : undefined,
+    instruments: instrumentsState,
+    snapping: snappingSettings,
   });
 
   if (params.role === 'phone') {
@@ -433,6 +441,18 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
   if (msg.type === 'layer:set-active') {
     doc.setActiveLayer(msg.layerId);
     broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: Date.now() });
+    return;
+  }
+
+  if (msg.type === 'instrument:update') {
+    instrumentsState[msg.instrumentId] = msg.state;
+    broadcast({ type: 'instruments:sync', instruments: instrumentsState }, client.sessionId);
+    return;
+  }
+
+  if (msg.type === 'snapping:update') {
+    snappingSettings = msg.settings;
+    broadcast({ type: 'snapping:sync', settings: snappingSettings }, client.sessionId);
     return;
   }
 
@@ -775,6 +795,53 @@ function handleAuthenticatedMessage(client: ConnectedClient, msg: ClientMessage)
       return;
     }
 
+    case 'shape:upsert': {
+      doc.upsertShape(msg.shape);
+      const now = Date.now();
+      storage.recordDurableOp(doc, {
+        kind: 'snapshot',
+        revision: doc.revision,
+        ts: now,
+        state: doc.serialize(),
+      });
+      broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: 'applied',
+        revision: doc.revision,
+        serverTimeMs: now,
+      });
+      broadcastNotebookStatus();
+      return;
+    }
+
+    case 'shape:convert-stroke': {
+      const converted = doc.convertStrokeToShape(msg.strokeId, msg.shape);
+      const now = Date.now();
+      if (converted) {
+        storage.recordDurableOp(doc, {
+          kind: 'snapshot',
+          revision: doc.revision,
+          ts: now,
+          state: doc.serialize(),
+        });
+        broadcast({ type: 'history:sync', snapshot: doc.getSnapshot(), serverTimeMs: now });
+        broadcastNotebookStatus();
+      }
+      sendJson(client.ws, {
+        type: 'ack',
+        operationId: msg.operationId,
+        sequence: msg.sequence,
+        status: converted ? 'applied' : 'rejected',
+        revision: doc.revision,
+        serverTimeMs: now,
+        reason: converted ? undefined : 'STROKE_NOT_FOUND',
+      });
+      return;
+    }
+
     case 'layer:create': {
       doc.createLayer(msg.name);
       const now = Date.now();
@@ -975,13 +1042,14 @@ const server = http.createServer(async (req, res) => {
       res.end(
         JSON.stringify({
           ok: true,
-          phase: 2,
+          phase: 3,
           schemaVersion: doc.schemaVersion,
           protocolVersion: PROTOCOL_VERSION,
           revision: doc.revision,
           committedStrokes: doc.getCommittedCount(),
           textCount: doc.getTexts().length,
           imageCount: doc.getImages().length,
+          shapeCount: doc.getShapes().length,
           layerCount: doc.getLayers().length,
           activeNotebook: nb.activeNotebook.title,
           saveStatus: nb.saveStatus,

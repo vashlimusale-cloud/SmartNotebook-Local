@@ -31,7 +31,7 @@ const EXT_TO_MIME: Record<string, SupportedImageMime> = {
 };
 
 export interface NotebookManifest {
-  schemaVersion: 1 | 2;
+  schemaVersion: 1 | 2 | 3;
   notebookId: string;
   title: string;
   createdAtMs: number;
@@ -40,6 +40,7 @@ export interface NotebookManifest {
   strokeCount: number;
   textCount?: number;
   imageCount?: number;
+  shapeCount?: number;
   layerCount?: number;
   background: CanvasBackground;
 }
@@ -272,6 +273,7 @@ export class NotebookStorage {
       strokeCount: doc.getCommittedCount(),
       textCount: doc.getTexts().length,
       imageCount: doc.getImages().length,
+      shapeCount: doc.getShapes().length,
       layerCount: doc.getLayers().length,
       background: doc.background,
     };
@@ -534,6 +536,7 @@ export class NotebookStorage {
       strokeCount: state.strokes.length,
       textCount: state.texts?.length ?? 0,
       imageCount: state.images?.length ?? 0,
+      shapeCount: state.shapes?.length ?? 0,
       layerCount: state.layers?.length ?? 1,
       background: state.background,
     };
